@@ -5,6 +5,23 @@ All notable changes to **Grok Imagine Toolkit** are documented here.
 This project adheres loosely to [Semantic Versioning](https://semver.org/) and the
 [Keep a Changelog](https://keepachangelog.com/) format. Newest releases first.
 
+## [2.1.0] — 2026-07-29
+
+Tag management, full backup/restore, an actionable dashboard, and a major search-indexing fix that finally captures every variation and video.
+
+### Added
+- **Tag management — rename, delete, merge** (🗂 Manage in the Tags panel). Rename a tag, bulk-delete tags, or merge several tags into one. Deleting removes only the tag — your images stay in your library. Merge reads each source tag's members fresh, skips images already in the target (safe to re-run), and only deletes a source once **all** of its images have moved without error; a checkbox chooses whether sources are deleted after merging (true merge) or kept (copy). Rate-limited and Stop-able. Built on Grok endpoints confirmed by live testing (`folder/update`, `folder/delete`, `post/like`).
+- **Backup & restore** (⚙️ Settings). Export every toolkit store — settings, saved prompts, download history, auto-tag rules, prompt-variable values — plus, optionally, the full search index, to a single JSON file. Import validates the file and restores it on any device. Grok account and tags are never touched.
+- **Actionable dashboard.** Keyword chips and month bars in the 📊 Dashboard are now clickable: a keyword runs that search, a month filters to that date range. If you're not on the Saved page it navigates there and applies the search once the index loads.
+- **↻ Rebuild index** button in the search tools row — clears and rebuilds the search index from scratch.
+
+### Fixed
+- **Search now indexes every image, video, and variation.** The indexer previously stored one record per post, missing child variations and videos entirely. It now walks the full `childPosts` tree (including nested edits), indexes each variation with its own prompt, and correctly identifies videos — so keyword search reaches edits and videos, not just top-level posts. Run **↻ Rebuild index** once to backfill your existing library.
+- **Bulk "Add to tag" is now idempotent** — images already in the target tag are skipped instead of re-added, and the skipped ones stay checked so you can see what was left as-is.
+- **Page navigation clears selection** — moving between pages in the Tags panel no longer keeps images from the previous page selected.
+- Fixed a stuck internal indexing flag that could make **Rebuild index** report "already running" and never start.
+- The download-filename-template field in Settings is now full-width, so long patterns are readable.
+
 ## [2.0.0] — 2026-06-19
 
 Major release. Every tool gained real capabilities, and the dock is now yours to style. All features below were tested live except where noted.
