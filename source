@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grok Imagine Toolkit
 // @namespace    https://grok.com/
-// @version      2.0.0
+// @version      2.1.0
 // @description  All-in-one toolkit for Grok Imagine: prompt search of your saved images, tag (folder) manager with rename/delete/merge and auto-tagging, bulk favorites downloader with ZIP export, a saved-prompts library with templates, a stats dashboard, and selectable dock styles.
 // @author       You
 // @match        https://grok.com/*
@@ -11,6 +11,7 @@
 // @grant        GM_download
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_listValues
 // @connect      grok.com
 // @connect      assets.grok.com
 // @connect      imagine-public.x.ai
@@ -311,6 +312,147 @@
   }
 
   // ===========================================================================
+  // UNIFIED BACKUP / RESTORE
+  // Bundles every GM-stored value (settings, saved prompts, download history,
+  // auto-tag rules, prompt-variable values, toggles) plus the IndexedDB search
+  // index into one JSON file, and restores them. Useful across devices and as
+  // a safety net before a risky Grok update.
+  // ===========================================================================
+  const BACKUP_FORMAT  = 'grok-imagine-toolkit-backup';
+  const BACKUP_DB_NAME = 'GrokSearchIndex';
+  const BACKUP_STORE   = 'posts';
+
+  // Read every record out of the search index (empty array if none / unavailable).
+  function backupReadIndex() {
+    return new Promise(resolve => {
+      let req;
+      try { req = indexedDB.open(BACKUP_DB_NAME); } catch (_) { resolve([]); return; }
+      req.onerror = () => resolve([]);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(BACKUP_STORE)) { db.close(); resolve([]); return; }
+        try {
+          const g = db.transaction(BACKUP_STORE, 'readonly').objectStore(BACKUP_STORE).getAll();
+          g.onsuccess = () => { resolve(g.result || []); db.close(); };
+          g.onerror   = () => { resolve([]); db.close(); };
+        } catch (_) { resolve([]); db.close(); }
+      };
+    });
+  }
+
+  // Merge records back into the search index, creating the DB/store if needed.
+  // Mirrors the search module's schema (store 'posts', keyPath 'id', createTime index).
+  function backupWriteIndex(records) {
+    return new Promise((resolve, reject) => {
+      if (!Array.isArray(records) || !records.length) { resolve(0); return; }
+      let req;
+      try { req = indexedDB.open(BACKUP_DB_NAME, 1); } catch (e) { reject(e); return; }
+      req.onupgradeneeded = e => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(BACKUP_STORE)) {
+          const store = db.createObjectStore(BACKUP_STORE, { keyPath: 'id' });
+          store.createIndex('createTime', 'createTime', { unique: false });
+        }
+      };
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(BACKUP_STORE)) { db.close(); reject(new Error('search index store missing')); return; }
+        try {
+          const tx = db.transaction(BACKUP_STORE, 'readwrite');
+          const store = tx.objectStore(BACKUP_STORE);
+          let n = 0;
+          for (const rec of records) { if (rec && rec.id != null) { store.put(rec); n++; } }
+          tx.oncomplete = () => { resolve(n); db.close(); };
+          tx.onerror    = () => { reject(tx.error); db.close(); };
+        } catch (e) { reject(e); }
+      };
+    });
+  }
+
+  // Build the full backup object. includeIndex=false keeps the file small
+  // (settings + prompts + history only); the index can always be rebuilt by
+  // visiting the Saved page.
+  async function buildBackup(includeIndex) {
+    const gm = {};
+    let keys = [];
+    try { keys = GM_listValues(); } catch (_) { keys = []; }
+    for (const k of keys) {
+      try { gm[k] = GM_getValue(k); } catch (_) { /* skip unreadable key */ }
+    }
+    const bundle = {
+      format: BACKUP_FORMAT,
+      backupVersion: 1,
+      exportedAt: new Date().toISOString(),
+      scriptVersion: (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || 'unknown',
+      gm,
+    };
+    if (includeIndex) {
+      const recs = await backupReadIndex();
+      bundle.searchIndex = recs;
+      bundle.searchIndexCount = recs.length;
+    }
+    return bundle;
+  }
+
+  async function exportToolkitData(includeIndex) {
+    const bundle = await buildBackup(includeIndex);
+    const json = JSON.stringify(bundle);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url  = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `grok-toolkit-backup-${stamp}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const kb = Math.round(json.length / 1024);
+    toast(`Backup exported (${kb} KB${includeIndex ? `, ${bundle.searchIndexCount} indexed` : ', no index'})`, 'success');
+  }
+
+  // Validate + apply a parsed backup object. Returns a summary string.
+  async function applyBackup(bundle) {
+    if (!bundle || bundle.format !== BACKUP_FORMAT || typeof bundle.gm !== 'object') {
+      throw new Error('This file is not a Grok Toolkit backup.');
+    }
+    let restored = 0;
+    for (const [k, v] of Object.entries(bundle.gm)) {
+      try { GM_setValue(k, v); restored++; } catch (e) { console.error('[Toolkit] restore key', k, e); }
+    }
+    _settings = null;  // force settings to reload from the restored value
+    let indexed = 0;
+    if (Array.isArray(bundle.searchIndex) && bundle.searchIndex.length) {
+      try { indexed = await backupWriteIndex(bundle.searchIndex); }
+      catch (e) { console.error('[Toolkit] restore index', e); }
+    }
+    return `Restored ${restored} setting group(s)` + (indexed ? ` and ${indexed} indexed image(s)` : '') + '.';
+  }
+
+  // ===========================================================================
+  // CROSS-MODULE SEARCH BRIDGE
+  // Lets the dashboard ask the search module to run a keyword or month-range
+  // search. If the search bar isn't ready on this page, the intent is stashed
+  // and we go to the Saved page, which applies it once its index has loaded.
+  // ===========================================================================
+  let searchBridge = null;
+  const PENDING_SEARCH_KEY = 'grok_toolkit_pending_search';
+  const SAVED_PATH = '/imagine/saved';
+  function setSearchBridge(b) { searchBridge = b; }
+  function requestSearch(intent) {
+    if (searchBridge && searchBridge.available()) { searchBridge.apply(intent); return 'applied'; }
+    try { sessionStorage.setItem(PENDING_SEARCH_KEY, JSON.stringify(intent)); } catch (_) {}
+    if (!location.pathname.includes(SAVED_PATH)) { location.href = location.origin + SAVED_PATH; return 'navigating'; }
+    return 'pending';
+  }
+  function takePendingSearch() {
+    let raw = null;
+    try { raw = sessionStorage.getItem(PENDING_SEARCH_KEY); } catch (_) {}
+    if (!raw) return null;
+    try { sessionStorage.removeItem(PENDING_SEARCH_KEY); } catch (_) {}
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  // ===========================================================================
   // MODULE 1 — FAVORITES SEARCH  (verbatim; top-center, self-managed visibility)
   // ===========================================================================
   (function () {
@@ -327,7 +469,8 @@
     const FAVORITES_PATH = '/imagine/saved';
 
     const allPosts = [];
-    const knownIds = new Set();
+    const knownIds = new Set();      // unique media-record ids (DB keys)
+    const knownPostIds = new Set();  // parent post ids (used to stop incremental fetch)
     let currentQuery = '';
     let currentPage  = 0;
     let currentSort  = 'newest';
@@ -441,16 +584,67 @@
       });
     }
 
-    function parsePost(post) {
-      if (!post.id) return null;
-      const prompt = post.prompt || post.originalPrompt || '';
-      return {
-        id:         post.id,
-        prompt,
-        thumbnail:  post.thumbnailImageUrl || post.mediaUrl || '',
-        mediaUrl:   post.mediaUrl || '',
-        createTime: post.createTime || '',
+    // A liked post is the ROOT of a tree: it has its own media, plus a
+    // `childPosts` tree of edits/variations (each a full post with its own
+    // prompt + media + nested childPosts), and `images[]`/`videos[]` arrays.
+    // We walk the whole tree and emit ONE index record per media item, each
+    // keyed by a stable unique id and linked back to the liked root post.
+    function mediaUrlOf(item) {
+      return item.hdMediaUrl || item.mediaUrl || item.imageUrl ||
+             item.videoUrl   || item.url      || (item.media && item.media.url) ||
+             item.fileUrl    || item.sourceUrl || '';
+    }
+    function isVideoItem(item, url) {
+      const mt = String(item.mediaType || item.type || '');
+      return /VIDEO/i.test(mt) || /\.(mp4|webm|mov)(\?|$)/i.test(url || '');
+    }
+    function parsePostRecords(post) {
+      if (!post || !post.id) return [];
+      const rootId = String(post.id);
+      const out = [];
+      const seenIds = new Set();     // unique record ids within this post
+      const seenUrls = new Set();    // avoid the same media twice (e.g. parent + images[])
+      const walked = new Set();      // cycle guard for the childPosts tree
+      let n = 0;
+
+      const walk = (item, inheritedPrompt) => {
+        if (!item) return;
+        const wid = String(item.id ?? '');
+        if (wid && walked.has(wid)) return;      // already processed this node
+        if (wid) walked.add(wid);
+
+        const url = mediaUrlOf(item);
+        const thumb = item.thumbnailImageUrl || item.thumbnail || item.posterUrl || '';
+        const prompt = item.prompt || item.originalPrompt || item.caption || inheritedPrompt || '';
+
+        if ((url || thumb) && !(url && seenUrls.has(url))) {
+          if (url) seenUrls.add(url);
+          const isVid = isVideoItem(item, url);
+          let id = String(item.id ?? item.postId ?? item.mediaId ?? item.generationId ?? '');
+          if (!id || seenIds.has(id)) id = rootId + ':' + n;
+          if (!seenIds.has(id)) {
+            seenIds.add(id); n++;
+            out.push({
+              id,
+              postId:     rootId,                 // card link always opens the liked root post
+              prompt,
+              thumbnail:  thumb || (isVid ? '' : url),
+              mediaUrl:   url,
+              createTime: item.createTime || post.createTime || '',
+              type:       isVid ? 'video' : 'image',
+            });
+          }
+        }
+
+        // Recurse into the whole tree. Children carry their own prompt but fall
+        // back to the inherited one if a node happens to lack it.
+        for (const c of (item.childPosts ?? item.children ?? item.mediaList ?? item.media ?? [])) walk(c, prompt);
+        for (const c of (item.images ?? [])) walk(c, prompt);
+        for (const c of (item.videos ?? [])) walk(c, prompt);
       };
+
+      walk(post, '');
+      return out;
     }
 
     // ─── Incremental: fetch only new posts until we hit a known ID ────────────
@@ -467,9 +661,10 @@
 
         let hitKnown = false;
         for (const post of posts) {
-          if (knownIds.has(post.id)) { hitKnown = true; break; }
-          const parsed = parsePost(post);
-          if (parsed) { newPosts.push(parsed); newCount++; }
+          if (knownPostIds.has(post.id)) { hitKnown = true; break; }
+          const recs = parsePostRecords(post);
+          for (const r of recs) { if (!knownIds.has(r.id)) { newPosts.push(r); newCount++; } }
+          knownPostIds.add(String(post.id));
         }
 
         if (hitKnown || !data.nextCursor || posts.length === 0) break;
@@ -508,9 +703,10 @@
         const posts = data.posts || [];
 
         for (const post of posts) {
-          if (knownIds.has(post.id)) continue;
-          const parsed = parsePost(post);
-          if (parsed) { allFetched.push(parsed); knownIds.add(parsed.id); }
+          if (knownPostIds.has(post.id)) continue;
+          const recs = parsePostRecords(post);
+          for (const r of recs) { if (!knownIds.has(r.id)) { allFetched.push(r); knownIds.add(r.id); } }
+          knownPostIds.add(String(post.id));
         }
 
         if (statusEl) statusEl.textContent = `indexing… ${allFetched.length.toLocaleString()}`;
@@ -553,6 +749,7 @@
       } catch (e) {
         console.error('[GrokSearch] IndexedDB failed:', e);
         if (statusEl) statusEl.textContent = 'DB error';
+        indexing = false;
         return;
       }
 
@@ -565,6 +762,7 @@
           if (seen.has(p.id)) continue;
           seen.add(p.id);
           knownIds.add(p.id);
+          knownPostIds.add(String(p.postId || p.id));   // legacy records: id WAS the post id
           allPosts.push(p);
         }
 
@@ -606,6 +804,36 @@
           setTimeout(() => { if (statusEl) statusEl.textContent = ''; }, 4000);
         }
       }
+      // If the dashboard (or another page) queued a search, run it now that the
+      // index is loaded and the bar is ready.
+      const pending = takePendingSearch();
+      if (pending) applySearchIntent(pending);
+      indexing = false;
+    }
+
+    // Drive the search bar programmatically (used by the dashboard bridge).
+    function applySearchIntent(intent) {
+      const input    = document.getElementById('grok-search-input');
+      const dFrom    = document.getElementById('grok-date-from');
+      const dTo      = document.getElementById('grok-date-to');
+      const clearBtn = document.getElementById('grok-search-clear');
+      if (intent && intent.q != null) {
+        currentQuery = String(intent.q).trim();
+        if (input) input.value = currentQuery;
+        dateFrom = ''; dateTo = '';
+        if (dFrom) dFrom.value = ''; if (dTo) dTo.value = '';
+        if (clearBtn) clearBtn.classList.toggle('visible', currentQuery.length > 0);
+      } else if (intent && intent.from) {
+        currentQuery = ''; if (input) input.value = '';
+        dateFrom = intent.from; dateTo = intent.to || '';
+        if (dFrom) dFrom.value = dateFrom; if (dTo) dTo.value = dateTo;
+        if (clearBtn) clearBtn.classList.remove('visible');
+      } else { return; }
+      currentPage = 0;
+      applyFilter();
+      const wrap = document.getElementById('grok-search-wrap');
+      if (wrap) wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (input) input.focus();
     }
 
     // ─── Results grid ──────────────────────────────────────────────────────────
@@ -650,7 +878,7 @@
       // right-click → "Copy link" all work natively, with no JS click handler.
       container.innerHTML = page.map(post => `
         <a class="grok-result-card"
-           href="https://grok.com/imagine/post/${encodeURIComponent(post.id)}"
+           href="https://grok.com/imagine/post/${encodeURIComponent(post.postId || post.id)}"
            target="_blank" rel="noopener"
            title="${escapeHtml(post.prompt)}">
           <img src="${escapeHtml(post.thumbnail)}" alt="${escapeHtml(post.prompt)}" loading="lazy" />
@@ -933,6 +1161,7 @@
           <input type="date" id="grok-date-to" title="To date">
           <button class="grok-tool-btn" id="grok-shuffle" title="Shuffle the current results">🔀 Shuffle</button>
           <button class="grok-tool-btn" id="grok-export" title="Export current results as JSON">⤓ Export</button>
+          <button class="grok-tool-btn" id="grok-reindex" title="Clear and rebuild the search index from scratch (picks up all images, videos, and their variations)">↻ Rebuild index</button>
         </div>
         <div id="grok-pager">
           <button class="grok-page-btn icon-only" id="grok-page-first" title="First page">
@@ -1018,6 +1247,36 @@
         toast(`Exported ${data.length.toLocaleString()} result${data.length === 1 ? '' : 's'} to JSON.`, 'success');
       });
 
+      const reindexBtn = document.getElementById('grok-reindex');
+      if (reindexBtn) reindexBtn.addEventListener('click', async () => {
+        if (indexing) { toast('Indexing is already running…', 'info'); return; }
+        if (!confirm('Rebuild the search index from scratch?\n\nThis clears the local index and re-fetches everything — all images, videos, and their variations. It can take a while for a large library, but nothing on Grok is changed.')) return;
+        reindexBtn.disabled = true;
+        const prevText = reindexBtn.textContent;
+        reindexBtn.textContent = '↻ Rebuilding…';
+        indexing = true;
+        const statusEl = document.getElementById('grok-stamp-status');
+        try {
+          await dbClear();
+          allPosts.length = 0;
+          knownIds.clear();
+          knownPostIds.clear();
+          matchedPosts = [];
+          loaded = false;
+          const count = await fetchFullIndex(statusEl);
+          loaded = true;
+          toast(`Rebuilt index: ${count.toLocaleString()} media item(s).`, 'success', 5000);
+          if (activeFilters()) { currentPage = 0; applyFilter(); }
+        } catch (e) {
+          console.error('[GrokSearch] rebuild failed', e);
+          toast('Rebuild failed: ' + e.message, 'error', 5000);
+          loaded = true;
+        }
+        indexing = false;
+        reindexBtn.disabled = false;
+        reindexBtn.textContent = prevText;
+      });
+
       firstBtn.addEventListener('click', () => { currentPage = 0; showResults(); });
       prevBtn.addEventListener('click',  () => { currentPage--; showResults(); });
       nextBtn.addEventListener('click',  () => { currentPage++; showResults(); });
@@ -1063,6 +1322,10 @@
       built = true;
       injectStyles();
       buildSearchBar();
+      setSearchBridge({
+        available: () => isFavoritesPage() && loaded && !!document.getElementById('grok-search-input'),
+        apply: applySearchIntent,
+      });
       setTimeout(loadAllPosts, 1000);
     }
 
@@ -1811,10 +2074,17 @@
         const fid = elBulkTag.value;
         if (!fid || selected.size === 0) return;
         const btn = e.currentTarget; btn.classList.add('gtm-busy'); btn.textContent = 'Adding…';
+        // Learn what's already in this tag so we skip those and only add new ones.
+        let members;
+        try { members = await loadFolderMembers(fid); }
+        catch (_) { members = folderMembers.get(fid) || new Set(); }
         const ids = [...selected];
-        let ok = 0;
+        let ok = 0, skipped = 0;
+        const skippedIds = [];
         for (const id of ids) {
+          if (members.has(id)) { skipped++; skippedIds.push(id); continue; }   // already in this tag — leave it alone
           try { await apiAddToFolder(id, fid); ok++;
+            members.add(id);
             if (!folderMembers.has(fid)) folderMembers.set(fid, new Set());
             folderMembers.get(fid).add(id);
             if (!postFolders.has(id)) postFolders.set(id, new Set());
@@ -1822,9 +2092,14 @@
           } catch (err) { console.error('[Tag Manager] add', id, err); }
         }
         btn.classList.remove('gtm-busy'); btn.textContent = 'Add to tag';
-        selected.clear();
+        // Keep the already-tagged (skipped) images checked so it's clear which
+        // ones were left as-is; drop the ones we just added.
+        selected = new Set(skippedIds);
         refreshTagSelectors(); render();
-        console.log(`[Tag Manager] added ${ok}/${ids.length} to ${folderById.get(fid)?.name || fid}`);
+        const name = folderById.get(fid)?.name || fid;
+        toast(`Added ${ok} to "${name}"` + (skipped ? `, skipped ${skipped} already tagged` : ''), (ok || skipped) ? 'success' : 'info');
+        console.log(`[Tag Manager] "${name}" has ${members.size} member(s). Added ${ok}/${ids.length}, skipped ${skipped}.`);
+        if (skippedIds.length) console.log('[Tag Manager] skipped (already in tag per Grok):', skippedIds);
       };
       overlay.querySelector('#gtm-selectall').onclick = () => { for (const p of pageSlice()) selected.add(p.id); render(); };
       overlay.querySelector('#gtm-clearsel').onclick = () => { selected.clear(); render(); };
@@ -1929,11 +2204,11 @@
       elPager.innerHTML = '';
       if (pages <= 1) return;
       const mk = (label, fn, dis) => { const b = document.createElement('button'); b.className = 'gtm-btn'; b.textContent = label; b.disabled = !!dis; if (dis) b.style.opacity = .4; b.onclick = fn; return b; };
-      elPager.appendChild(mk('« First', () => { page = 0; render(); }, page === 0));
-      elPager.appendChild(mk('‹ Prev', () => { page--; render(); }, page === 0));
+      elPager.appendChild(mk('« First', () => { selected.clear(); page = 0; render(); }, page === 0));
+      elPager.appendChild(mk('‹ Prev', () => { selected.clear(); page--; render(); }, page === 0));
       const span = document.createElement('span'); span.textContent = `Page ${page + 1} / ${pages}`; elPager.appendChild(span);
-      elPager.appendChild(mk('Next ›', () => { page++; render(); }, page >= pages - 1));
-      elPager.appendChild(mk('Last »', () => { page = pages - 1; render(); }, page >= pages - 1));
+      elPager.appendChild(mk('Next ›', () => { selected.clear(); page++; render(); }, page >= pages - 1));
+      elPager.appendChild(mk('Last »', () => { selected.clear(); page = pages - 1; render(); }, page >= pages - 1));
     }
 
     function renderEmpty() {
@@ -3800,7 +4075,7 @@ Generate new images, save them, then click again.`);
           border-radius: 8px; padding: 7px 9px; font: 14px system-ui, sans-serif; outline: none; text-align: right; }
         .grokset-row input:focus { border-color: #1d9bf0; }
         .grokset-row-text { flex-direction: column; align-items: stretch; gap: 6px; }
-        .grokset-textinput { width: 100%; box-sizing: border-box; text-align: left !important;
+        .grokset-textinput { width: 100% !important; box-sizing: border-box; text-align: left !important;
           font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important; }
         #grokset-foot { display: flex; gap: 8px; margin-top: 20px; }
         .grokset-btn { flex: 1; border-radius: 8px; padding: 9px 12px; cursor: pointer; font: 600 13px system-ui, sans-serif; border: 1px solid #3a3f44; }
@@ -3809,6 +4084,16 @@ Generate new images, save them, then click again.`);
         .grokset-reset { background: #2a2e33; color: #e7e9ea; }
         .grokset-reset:hover { background: #343a40; }
         #grokset-note { margin-top: 12px; font-size: 12px; color: #f0a868; min-height: 16px; }
+        #grokset-backup { margin-top: 18px; padding-top: 16px; border-top: 1px solid #2a2e33; }
+        #grokset-backup .grokset-backup-title { font: 600 13px system-ui, sans-serif; color: #e7e9ea; margin-bottom: 8px; }
+        #grokset-backup .grokset-backup-chk { display: flex; align-items: center; gap: 8px; color: #cbd5e1; font-size: 12.5px; margin-bottom: 10px; cursor: pointer; }
+        #grokset-backup .grokset-backup-chk input { width: 15px; height: 15px; }
+        #grokset-backup .grokset-backup-row { display: flex; gap: 8px; }
+        #grokset-backup .grokset-export { background: #2a2e33; color: #e7e9ea; }
+        #grokset-backup .grokset-export:hover { background: #343a40; }
+        #grokset-backup .grokset-import { background: #2a2e33; color: #e7e9ea; }
+        #grokset-backup .grokset-import:hover { background: #343a40; }
+        #grokset-backup .grokset-backup-note { margin-top: 8px; font-size: 11.5px; color: #8b98a5; line-height: 1.5; }
       `;
       document.head.appendChild(style);
 
@@ -3851,6 +4136,16 @@ Generate new images, save them, then click again.`);
             ).join('') +
           '</div>' +
           '<div id="grokset-note"></div>' +
+          '<div id="grokset-backup">' +
+            '<div class="grokset-backup-title">Backup &amp; restore</div>' +
+            '<label class="grokset-backup-chk"><input type="checkbox" id="grokset-bk-index" checked> Include search index (larger file, avoids re-indexing)</label>' +
+            '<div class="grokset-backup-row">' +
+              '<button type="button" class="grokset-btn grokset-export">⤓ Export data</button>' +
+              '<button type="button" class="grokset-btn grokset-import">⤒ Import…</button>' +
+              '<input type="file" id="grokset-import-file" accept="application/json,.json" style="display:none">' +
+            '</div>' +
+            '<div class="grokset-backup-note">Saves settings, saved prompts, download history, and auto-tag rules (plus the search index, if checked) to one JSON file. Import overwrites these on this device — your Grok account and tags are not touched.</div>' +
+          '</div>' +
           '<div id="grokset-foot">' +
             '<button type="button" class="grokset-btn grokset-reset">Reset to defaults</button>' +
             '<button type="button" class="grokset-btn grokset-save">Save</button>' +
@@ -3861,6 +4156,45 @@ Generate new images, save them, then click again.`);
       overlay.addEventListener('click', e => { if (e.target === overlay) setOpen(false); });
       overlay.querySelector('.grokset-save').addEventListener('click', save);
       overlay.querySelector('.grokset-reset').addEventListener('click', resetToDefaults);
+      // ── Backup / restore wiring ──
+      const bkIndex  = overlay.querySelector('#grokset-bk-index');
+      const bkFile   = overlay.querySelector('#grokset-import-file');
+      overlay.querySelector('.grokset-export').addEventListener('click', async (e) => {
+        const b = e.currentTarget; b.disabled = true;
+        try { await exportToolkitData(bkIndex.checked); }
+        catch (err) { toast('Export failed: ' + err.message, 'error'); }
+        b.disabled = false;
+      });
+      overlay.querySelector('.grokset-import').addEventListener('click', () => bkFile.click());
+      bkFile.addEventListener('change', async () => {
+        const file = bkFile.files && bkFile.files[0];
+        bkFile.value = '';
+        if (!file) return;
+        let bundle;
+        try { bundle = JSON.parse(await file.text()); }
+        catch (_) { toast('Could not read that file (not valid JSON).', 'error'); return; }
+        if (!bundle || bundle.format !== BACKUP_FORMAT) { toast('That file is not a Grok Toolkit backup.', 'error'); return; }
+        const hasIdx = Array.isArray(bundle.searchIndex) && bundle.searchIndex.length;
+        const ok = confirm(
+          'Import this backup?\n\n' +
+          'Exported: ' + (bundle.exportedAt || 'unknown') + '\n' +
+          'From script v' + (bundle.scriptVersion || '?') + '\n' +
+          (hasIdx ? 'Includes ' + bundle.searchIndex.length + ' indexed image(s).\n' : 'No search index in this file.\n') +
+          '\nThis overwrites your current settings, saved prompts, download history, and rules on this device. Your Grok account and tags are not affected.'
+        );
+        if (!ok) return;
+        const note = overlay.querySelector('#grokset-note');
+        if (note) { note.style.color = '#9fb2c8'; note.textContent = 'Importing…'; }
+        try {
+          const summary = await applyBackup(bundle);
+          if (note) note.textContent = summary + ' Reload the page to apply.';
+          toast(summary + ' Reload to apply.', 'success', 6000);
+          populate();  // reflect any restored settings values in the open panel
+        } catch (err) {
+          if (note) { note.style.color = '#ef4444'; note.textContent = 'Import failed: ' + err.message; }
+          toast('Import failed: ' + err.message, 'error', 6000);
+        }
+      });
       btn.addEventListener('click', () => { populate(); setOpen(true); });
       document.addEventListener('keydown', e => {
         if (e.key === 'Escape' && overlay && overlay.classList.contains('open')) setOpen(false);
@@ -4005,7 +4339,13 @@ Generate new images, save them, then click again.`);
         .gd-bar-lbl { font-size: 9.5px; color: #6e7b87; transform: rotate(-45deg); white-space: nowrap; }
         .gd-words { display: flex; flex-wrap: wrap; gap: 6px; }
         .gd-chip { background: #20242a; border: 1px solid #2f3336; border-radius: 999px; padding: 4px 10px; font-size: 12px; color: #cdd1d5; }
+        .gd-chip[data-word] { cursor: pointer; transition: background .12s, border-color .12s; }
+        .gd-chip[data-word]:hover { background: #2a2f3a; border-color: #6366f1; }
         .gd-chip b { color: #a5b4fc; margin-left: 5px; }
+        .gd-bar-wrap[data-month] { cursor: pointer; border-radius: 6px; transition: background .12s; }
+        .gd-bar-wrap[data-month]:hover { background: rgba(99,102,241,0.14); }
+        .gd-bar-wrap[data-month]:hover .gd-bar { filter: brightness(1.25); }
+        .gd-hint { font-size: 11px; color: #6e7b87; margin-top: 10px; }
         .gd-empty { color: #8b98a5; font-size: 13px; padding: 10px 0; }
       `;
       document.head.appendChild(style);
@@ -4070,7 +4410,7 @@ Generate new images, save them, then click again.`);
             recent.map(k => {
               const v = agg.byMonth[k];
               const h = Math.max(3, Math.round(v / max * 90));
-              return '<div class="gd-bar-wrap" title="' + k + ': ' + v + '">' +
+              return '<div class="gd-bar-wrap" data-month="' + k + '" title="' + k + ': ' + v + ' — click to filter to this month">' +
                 '<span class="gd-bar-val">' + v + '</span>' +
                 '<div class="gd-bar" style="height:' + h + 'px"></div>' +
                 '<span class="gd-bar-lbl">' + k.slice(2) + '</span></div>';
@@ -4079,12 +4419,44 @@ Generate new images, save them, then click again.`);
 
       const words = agg.topWords.length
         ? '<div class="gd-sec-title">Top prompt keywords</div><div class="gd-words">' +
-            agg.topWords.map(([w, n]) => '<span class="gd-chip">' + esc(w) + '<b>' + n + '</b></span>').join('') + '</div>'
+            agg.topWords.map(([w, n]) => '<span class="gd-chip" data-word="' + esc(w) + '" title="Search for &quot;' + esc(w) + '&quot;">' + esc(w) + '<b>' + n + '</b></span>').join('') + '</div>'
         : '';
+
+      const hint = (recent.length || agg.topWords.length)
+        ? '<div class="gd-hint">Tip: click a keyword to search for it, or a month to filter to that range.</div>' : '';
 
       body.innerHTML =
         (posts === null ? '<div class="gd-empty" style="margin-bottom:10px">Couldn’t read the search index — counts below may be partial.</div>' : '') +
-        '<div class="gd-cards">' + cards + '</div>' + span + chart + words;
+        '<div class="gd-cards">' + cards + '</div>' + span + chart + words + hint;
+
+      // Wire the actionable bits: keyword chips → text search, month bars → date filter.
+      body.querySelectorAll('.gd-chip[data-word]').forEach(el => {
+        el.addEventListener('click', () => triggerSearch({ q: el.dataset.word }, '“' + el.dataset.word + '”'));
+      });
+      body.querySelectorAll('.gd-bar-wrap[data-month]').forEach(el => {
+        el.addEventListener('click', () => {
+          const r = monthRange(el.dataset.month);
+          triggerSearch({ from: r.from, to: r.to }, el.dataset.month);
+        });
+      });
+    }
+
+    // 'YYYY-MM' → inclusive {from, to} covering the whole month.
+    function monthRange(ym) {
+      const parts = String(ym).split('-');
+      const y = Number(parts[0]), m = Number(parts[1]);
+      const last = new Date(y, m, 0).getDate();   // day 0 of next month = last day of this one
+      return { from: ym + '-01', to: ym + '-' + String(last).padStart(2, '0') };
+    }
+
+    // Ask the search module to run this, close the dashboard, and report.
+    function triggerSearch(intent, label) {
+      let result = 'applied';
+      try { result = requestSearch(intent); } catch (_) {}
+      setOpen(false);
+      if (result === 'navigating')      toast('Opening Saved page to search ' + label + '…', 'info');
+      else if (result === 'pending')    toast('Will search ' + label + ' once indexing finishes…', 'info');
+      else                              toast('Searching ' + label, 'success', 2000);
     }
 
     function card(num, label, sub) {
