@@ -41,6 +41,7 @@ Beyond the four core tools, 2.0 adds prompt **templates with variables**, **cust
 - **First-time full index** of your entire saved library, with a live status readout in the bar.
 - **Incremental updates** — later visits only fetch images newer than what's already stored, stopping as soon as they hit a known one.
 - **Multi-term search** — every term must match the prompt.
+- **✨ Related** — also shows images Grok's own search finds, even when their prompts don't use your words. They come after the exact matches and are marked **related**. The button switches them on or off here and in the Tags panel together.
 - **Finds edits and videos too** — a result also matches on the prompts of the images it was made from, so searching `nurse` includes a nurse image you later edited with `change the background` or turned into a video. The Tags panel search and auto-tag rules work the same way.
 - **Newest / oldest sort** toggle.
 - **Date filter** — From/To date pickers that narrow results by creation date; works with a keyword search or on its own.
@@ -59,7 +60,8 @@ Beyond the four core tools, 2.0 adds prompt **templates with variables**, **cust
 - **Per-image tagging** via a popover that shows current membership and lets you add to any tag.
 - **Bulk select + tag** — multi-select images and add them all to a tag at once.
 - **Sidebar filters** — **All**, **Untagged**, and one entry per tag, each with a live count.
-- **In-grid prompt search** to narrow the view.
+- **In-grid prompt search** across all images. Pick a tag while searching to narrow the results to it.
+- **Same results as Favorites Search** for any words, including **✨ Related** images.
 - **Paginated grid** (first / prev / next / last).
 - **Reload (↻)** to pull fresh tags and counts from Grok.
 - **Deferred counting** — the heavy per-tag membership scan only runs the first time you open the panel, not on page load.

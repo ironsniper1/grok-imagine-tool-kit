@@ -5,6 +5,21 @@ All notable changes to **Grok Imagine Toolkit** are documented here.
 This project adheres loosely to [Semantic Versioning](https://semver.org/) and the
 [Keep a Changelog](https://keepachangelog.com/) format. Newest releases first.
 
+## [2.4.2] — 2026-12-29
+
+### Fixed
+- **The search bar and the Tags panel now give the same results for any search.** Both use the same search code, show the same number per page (Search results per page in Settings), and list images in the same order.
+- The search bar also shows the related images Grok's own search finds, marked "related" after the exact matches. The Related button turns them on or off in both places.
+
+## [2.4.1] — 2026-12-29
+
+### Fixed
+- **Searching in the Tags panel no longer misses images because a tag was selected.** A new search always covers all images. Picking a tag while searching narrows the results, and a bar says so with a button to go back to all images.
+
+### Added
+- **The Tags panel also shows what Grok's own search finds**, such as Halloween costumes for "witch". These come after the exact matches, marked "related". Turn them off with the Related button.
+- Settings shows which version is installed.
+
 ## [2.4.0] — 2026-12-29
 
 ### Added

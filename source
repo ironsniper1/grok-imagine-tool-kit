@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grok Imagine Toolkit
 // @namespace    https://grok.com/
-// @version      2.4.0
+// @version      2.4.2
 // @description  All-in-one toolkit for Grok Imagine: prompt search of your saved images, tag (folder) manager with rename/delete/merge and auto-tagging, bulk favorites downloader with ZIP export, a saved-prompts library with templates, a stats dashboard, and selectable dock styles.
 // @author       You
 // @match        https://grok.com/*
@@ -829,6 +829,22 @@
       return ids.map(id => records.get(id)).filter(Boolean);
     }
 
+    // Ids Grok's own search returns, best match first. It also finds related
+    // images whose prompts never use the word. Capped at SEARCH_PAGES × 100.
+    // stillWanted() lets a newer search abandon this one between pages.
+    const SEARCH_PAGES = 10;
+    async function searchIds(query, stillWanted) {
+      const ids = new Set();
+      let cursor = null;
+      for (let i = 0; i < SEARCH_PAGES; i++) {
+        const j = await request('/rest/media/search/query', Object.assign({ query, limit: 100 }, cursor ? { cursor } : {}));
+        for (const r of j.results || []) if (r.postId) ids.add(String(r.postId));
+        cursor = j.nextCursor || null;
+        if (!cursor || !(j.results || []).length || !stillWanted()) break;
+      }
+      return [...ids];
+    }
+
     async function tagsFor(assetId) {
       try {
         const j = await request('/rest/media/collection/for-asset', { assetId });
@@ -862,8 +878,101 @@
     const postUrl = rec => ORIGIN + '/imagine/post/' + encodeURIComponent(rec.postId || rec.id) +
       (rec.conversationId ? '?conversation=' + encodeURIComponent(rec.conversationId) : '');
 
-    return { request, mapLimit, listTags, likedIds, tagIds, fetchRecords, conversationPage, conversationRecords, postLinks, tagsFor, createTag, addToTag, renameTag, deleteTag, postUrl };
+    return { request, mapLimit, listTags, likedIds, tagIds, fetchRecords, conversationPage, conversationRecords, postLinks, searchIds, tagsFor, createTag, addToTag, renameTag, deleteTag, postUrl };
   })();
+
+  // ===========================================================================
+  // SHARED SEARCH
+  // The search bar and the Tags panel both search through here, so the same
+  // words always give the same results in both.
+  // ===========================================================================
+
+  // Items of `scope` matching every word, in scope's order, followed by what
+  // Grok's own search found. `posts` is the whole index (for edit links).
+  function searchPosts(posts, scope, query, relatedIds) {
+    // Word-boundary match (\b) so "mage" matches "mage"/"mages" but not the
+    // "mage" inside "image". Prefix-anchored so partial typing still works.
+    const matchers = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+      .map(t => new RegExp('\\b' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    if (!matchers.length) return { list: scope, exactCount: scope.length };
+    const prompts = promptIndex(posts);
+    const exact = scope.filter(p => { const hay = prompts.text(p).toLowerCase(); return matchers.every(re => re.test(hay)); });
+    const got  = new Set(exact.map(p => p.id));
+    const byId = new Map(scope.map(p => [p.id, p]));
+    const extra = (relatedIds || []).filter(id => !got.has(id) && byId.has(id)).map(id => byId.get(id));
+    return { list: exact.concat(extra), exactCount: exact.length };
+  }
+
+  // Newest first. Images made in one batch share a timestamp, so ids break the
+  // tie; otherwise the two searches would list them in different orders.
+  function sortNewest(posts) {
+    const time = new Map(posts.map(p => [p, Date.parse(p.createTime) || 0]));
+    return posts.sort((a, b) => time.get(b) - time.get(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+
+  // "109 matches + 75 related"
+  function matchCountText(exactCount, total, state) {
+    const extra = total - exactCount;
+    return `${exactCount.toLocaleString()} match${exactCount === 1 ? '' : 'es'}` +
+      (extra ? ` + ${extra.toLocaleString()} related` : state === 'loading' ? ' · asking Grok…' : state === 'failed' ? ' · Grok search unavailable' : '');
+  }
+
+  // Grok's own search also finds images whose prompts never use the words typed.
+  // One on/off switch, shared by both searches.
+  const relatedSwitch = (() => {
+    const KEY = 'grok_tags_related', listeners = [];
+    let on = GM_getValue(KEY, true) !== false;
+    return {
+      on: () => on,
+      // Wire up a button; onToggle runs whenever either button is used.
+      bind(btn, onToggle) {
+        const paint = () => btn.classList.toggle('on', on);
+        paint();
+        listeners.push(() => { paint(); onToggle(); });
+        btn.onclick = () => { on = !on; GM_setValue(KEY, on); listeners.forEach(f => f()); };
+      },
+    };
+  })();
+
+  // One search box's Grok results. getPosts() is its index snapshot, addPosts()
+  // stores records it lacks, onChange() redraws when an answer arrives.
+  function relatedSearch({ getPosts, addPosts, onChange }) {
+    let cur = { q: '', ids: [], state: '' };   // state: '' | 'loading' | 'failed'
+    let timer = null;
+    const clean = q => q.trim().toLowerCase();
+    return {
+      ids:   q => cur.q && cur.q === clean(q) ? cur.ids : [],
+      state: q => cur.q && cur.q === clean(q) ? cur.state : '',
+      // Safe to call on every redraw: only a changed query asks again. Waits for
+      // a pause in typing; exact matches are already on screen by then.
+      request(query) {
+        const q = relatedSwitch.on() && clean(query).length >= 3 ? clean(query) : '';
+        if (cur.q === q) return;
+        clearTimeout(timer);
+        const mine = cur = { q, ids: [], state: q ? 'loading' : '' };
+        if (!q) return;
+        timer = setTimeout(async () => {
+          try {
+            const ids = await media.searchIds(q, () => cur === mine);
+            if (cur !== mine) return;
+            const have = new Set(getPosts().map(p => p.id));
+            const missing = ids.filter(id => !have.has(id));
+            for (let i = 0; i < missing.length && cur === mine; i += 50) {
+              const recs = await media.fetchRecords(missing.slice(i, i + 50));
+              const now = new Set(getPosts().map(p => p.id));   // may have grown meanwhile
+              const add = recs.filter(r => !now.has(r.id));
+              if (add.length) await addPosts(add);
+            }
+            mine.ids = ids; mine.state = '';
+          } catch (e) {
+            console.warn('[Toolkit] Grok search failed', e.message);
+            mine.state = 'failed';
+          }
+          if (cur === mine) onChange();
+        }, 500);
+      },
+    };
+  }
 
   // ===========================================================================
   // MODULE 1— FAVORITES SEARCH  (verbatim; top-center, self-managed visibility)
@@ -889,6 +998,25 @@
     let dateFrom     = '';   // yyyy-mm-dd from the date picker (inclusive)
     let dateTo       = '';   // yyyy-mm-dd from the date picker (inclusive)
     let loaded       = false;
+
+    let exactCount   = 0;    // matchedPosts beyond this many are Grok's related ones
+    let relatedIds   = new Set();   // ids of those, for their badge (survives Shuffle)
+    const related = relatedSearch({
+      getPosts: () => allPosts,
+      addPosts: async recs => {
+        for (const r of recs) { allPosts.push(r); knownIds.add(r.id); knownPostIds.add(r.id); }
+        await dbPutMany(recs);
+      },
+      onChange: () => refreshResults(),
+    });
+
+    // Redo the current search without losing the page the user is on.
+    function refreshResults() {
+      if (!activeFilters() || !isFavoritesPage()) return;
+      const page = currentPage;
+      applyFilter();
+      if (matchedPosts.length && page) { currentPage = page; showResults(); }
+    }
 
     // A search is "active" if there's a text query OR a date-range filter.
     function activeFilters() { return currentQuery.length > 0 || !!dateFrom || !!dateTo; }
@@ -1125,11 +1253,7 @@
         console.error('[GrokSearch] creation sync failed', e);
         toast('Couldn’t finish adding your creations to search: ' + e.message + '. It will continue on your next visit.', 'error', 7000);
       }
-      if ((added || linked) && activeFilters()) {     // refresh what's on screen, staying on the same page
-        const page = currentPage;
-        applyFilter();
-        if (matchedPosts.length && page) { currentPage = page; showResults(); }
-      }
+      if (added || linked) refreshResults();
       return added;
     }
 
@@ -1458,6 +1582,7 @@
           ${!post.thumbnail && post.type === 'video'
             ? `<video src="${escapeHtml(post.mediaUrl)}" muted playsinline preload="metadata"></video>`
             : `<img src="${escapeHtml(post.thumbnail || post.mediaUrl)}" alt="${escapeHtml(prompts.caption(post))}" loading="lazy" />`}
+          ${relatedIds.has(post.id) ? '<span class="grok-result-rel">related</span>' : ''}
           <div class="grok-result-prompt">${escapeHtml(prompts.caption(post))}</div>
         </a>
       `).join('');
@@ -1490,21 +1615,12 @@
         return;
       }
 
-      const terms = currentQuery.toLowerCase().split(/\s+/).filter(Boolean);
-      // Match on a word boundary (\b) so e.g. "mage" matches "mage"/"mages" but
-      // NOT the "mage" inside "image". Prefix-anchored only, so partial typing
-      // like "warr" still matches "warrior". Regexes are built once per query.
-      const matchers = terms.map(t =>
-        new RegExp('\\b' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      );
-
       prompts = promptIndex(allPosts);   // rebuilt per search: indexing may have added records
+      related.request(currentQuery);
       const fromTs = dateFrom ? new Date(dateFrom + 'T00:00:00').getTime() : null;
       const toTs   = dateTo   ? new Date(dateTo   + 'T23:59:59.999').getTime() : null;
 
-      matchedPosts = allPosts.filter(post => {
-        const p = matchers.length ? prompts.text(post).toLowerCase() : '';
-        if (!matchers.every(re => re.test(p))) return false;
+      const scope = allPosts.filter(post => {
         if (fromTs !== null || toTs !== null) {
           const t = toTimestamp(post.createTime);
           if (isNaN(t)) return false;
@@ -1514,11 +1630,12 @@
         return true;
       });
 
-      matchedPosts.sort((a, b) => {
-        const ta = a.createTime ? new Date(a.createTime).getTime() : 0;
-        const tb = b.createTime ? new Date(b.createTime).getTime() : 0;
-        return currentSort === 'oldest' ? ta - tb : tb - ta;
-      });
+      sortNewest(scope);
+      if (currentSort === 'oldest') scope.reverse();
+      const found = searchPosts(allPosts, scope, currentQuery, related.ids(currentQuery));
+      matchedPosts = found.list;
+      exactCount   = found.exactCount;
+      relatedIds   = new Set(matchedPosts.slice(exactCount).map(p => p.id));
 
       currentPage = 0;
       const noResults = document.getElementById('grok-no-results');
@@ -1528,7 +1645,7 @@
         if (noResults) {
           // Explain *why* it's empty — especially helpful when a date range
           // excludes everything (e.g. picking a year with no images).
-          let msg = 'No images match your search';
+          let msg = related.state(currentQuery) === 'loading' ? 'No exact matches. Asking Grok…' : 'No images match your search';
           if (dateFrom || dateTo) {
             const range = (dateFrom && dateTo) ? `between ${dateFrom} and ${dateTo}`
                         : dateFrom ? `on or after ${dateFrom}`
@@ -1558,7 +1675,7 @@
       const nextBtn   = document.getElementById('grok-page-next');
       const lastBtn   = document.getElementById('grok-page-last');
 
-      if (countEl)   countEl.textContent   = hasResults ? `${matchedPosts.length.toLocaleString()} match${matchedPosts.length !== 1 ? 'es' : ''}` : '';
+      if (countEl)   countEl.textContent   = hasResults ? matchCountText(Math.min(exactCount, matchedPosts.length), matchedPosts.length, related.state(currentQuery)) : '';
       if (pagerEl)   pagerEl.style.display = hasResults ? 'flex' : 'none';
       if (pageLabel) pageLabel.textContent  = `${(currentPage + 1).toLocaleString()} / ${totalPages.toLocaleString()}`;
       if (firstBtn)  firstBtn.disabled      = currentPage === 0;
@@ -1644,6 +1761,11 @@
           font-family: -apple-system, BlinkMacSystemFont, sans-serif; white-space: nowrap;
         }
         .grok-tool-btn:hover { background: rgba(139,92,246,0.2); border-color: rgba(139,92,246,0.5); color: #fff; }
+        .grok-tool-btn.on { background: rgba(139,92,246,0.35); border-color: rgba(139,92,246,0.7); color: #fff; }
+        .grok-result-rel {
+          position: absolute; top: 8px; left: 8px; font-size: 10px; padding: 2px 7px;
+          border-radius: 999px; background: #3a2c11; color: #ffd58a;
+        }
         #grok-pager {
           display: none; align-items: center; gap: 5px;
           background: rgba(15,15,20,0.88); border: 1px solid rgba(255,255,255,0.1);
@@ -1737,6 +1859,7 @@
           <input type="date" id="grok-date-from" title="From date">
           <span class="grok-tool-dash">–</span>
           <input type="date" id="grok-date-to" title="To date">
+          <button class="grok-tool-btn" id="grok-related" title="Also show images Grok's own search finds, even when their prompts don't use your words. They come after the exact matches.">✨ Related</button>
           <button class="grok-tool-btn" id="grok-shuffle" title="Shuffle the current results">🔀 Shuffle</button>
           <button class="grok-tool-btn" id="grok-export" title="Export current results as JSON">⤓ Export</button>
           <button class="grok-tool-btn" id="grok-reindex" title="Clear and rebuild the search index from scratch (picks up all images, videos, and their variations)">↻ Rebuild index</button>
@@ -1801,6 +1924,11 @@
       const dateToEl   = document.getElementById('grok-date-to');
       dateFromEl.addEventListener('change', () => { dateFrom = dateFromEl.value; currentPage = 0; applyFilter(); });
       dateToEl.addEventListener('change',   () => { dateTo   = dateToEl.value;   currentPage = 0; applyFilter(); });
+
+      relatedSwitch.bind(document.getElementById('grok-related'), () => {
+        currentPage = 0;
+        if (activeFilters() && isFavoritesPage()) applyFilter();
+      });
 
       document.getElementById('grok-shuffle').addEventListener('click', () => {
         if (!matchedPosts.length) { toast('Run a search first, then shuffle.', 'info'); return; }
@@ -1934,7 +2062,7 @@
 
     // ─── Config ────────────────────────────────────────────────────────────────
     // Read-only source for the searchable grid: the index your favorites-search script builds.
-    const PAGE_SIZE    = 24;
+    const PAGE_SIZE    = settingsGet('searchPageSize');   // same as the search bar, so page counts agree
 
     // ─── State ───────────────────────────────────────────────────────────────────
     let allPosts      = [];            // [{ id, prompt, thumbnail, mediaUrl, createTime }] from local index
@@ -2471,11 +2599,16 @@
     // ─── IndexedDB: read the favorites-search index (read-only) ──────────────────
     // Newest first, like the search page (the database returns them in id order).
     const readAllPosts = async () => {
-      const time = p => Date.parse(p.createTime) || 0;
-      return (await backupReadIndex()).sort((a, b) => time(b) - time(a));
+      return sortNewest(await backupReadIndex());
     };
 
     // ─── Filtering ──────────────────────────────────────────────────────────────
+    let exactCount = 0;   // of the last getFiltered() list; the rest are Grok's related ones
+    const related = relatedSearch({
+      getPosts: () => allPosts,
+      addPosts: async recs => { allPosts = allPosts.concat(recs); await backupWriteIndex(recs); },
+      onChange: () => { if (panelOpen) render(); },
+    });
     function getFiltered() {
       let list = allPosts;
       if (activeFilter === '__untagged__') {
@@ -2484,18 +2617,10 @@
         const set = folderMembers.get(activeFilter) || new Set();
         list = list.filter(p => set.has(p.id));
       }
-      const q = query.trim().toLowerCase();
-      if (q) {
-        const terms = q.split(/\s+/).filter(Boolean);
-        // Word-boundary match (\b) so "mage" matches "mage"/"mages" but not the
-        // "mage" inside "image". Prefix-anchored so partial typing still works.
-        const matchers = terms.map(t => new RegExp('\\b' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-        const prompts = promptIndex(allPosts);
-        list = list.filter(p => { const hay = prompts.text(p).toLowerCase(); return matchers.every(re => re.test(hay)); });
-      }
-      return list;
+      const found = searchPosts(allPosts, list, query, related.ids(query));
+      exactCount = found.exactCount;
+      return found.list;
     }
-
     // ─── Styles ──────────────────────────────────────────────────────────────────
     // NOTE: #gtm-launch position changed from fixed bottom-right to relative, so it
     // flows inside the shared toolkit dock instead of overlapping the downloader.
@@ -2516,6 +2641,8 @@
       .gtm-btn.primary:hover { background: #1a8cd8; }
       .gtm-btn.on { background: #1d9bf0; border-color: #1d9bf0; color: #fff; }
       #gtm-count { opacity: .7; font-size: 13px; margin-left: auto; }
+      #gtm-scope { display: none; gap: 10px; align-items: center; flex-wrap: wrap; padding: 8px 14px; background: #3a2c11; color: #ffd58a; border-bottom: 1px solid #2f3336; font-size: 13px; }
+      #gtm-scope.show { display: flex; }
       #gtm-bulkbar { display: none; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 14px; background: #11283a; border-bottom: 1px solid #2f3336; }
       #gtm-bulkbar.show { display: flex; }
       #gtm-body { flex: 1; display: flex; min-height: 0; }
@@ -2535,6 +2662,7 @@
       .gtm-card img, .gtm-card video { width: 100%; aspect-ratio: 1/1; object-fit: cover; display: block; background: #0c0e10; }
       .gtm-card .gtm-prompt { font-size: 11px; line-height: 1.35; padding: 7px 8px; color: #b9bdc2; max-height: 48px; overflow: hidden; }
       .gtm-badges { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 8px; }
+      .gtm-badge.rel { background: #3a2c11; color: #ffd58a; }
       .gtm-badge { font-size: 10px; background: #21364a; color: #8fc7ff; border-radius: 999px; padding: 2px 7px; }
       .gtm-tagbtn { position: absolute; top: 6px; right: 6px; z-index: 2; background: rgba(0,0,0,.6); color: #fff; border: none; border-radius: 8px; width: 28px; height: 28px; font-size: 14px; cursor: pointer; line-height: 28px; text-align: center; }
       .gtm-tagbtn:hover { background: #1d9bf0; }
@@ -2570,6 +2698,7 @@
         <div id="gtm-panel">
           <div id="gtm-head">
             <input id="gtm-search" type="text" placeholder="Search prompts…" />
+            <button class="gtm-btn" id="gtm-related" title="Also show images Grok's own search finds, even when their prompts don't use your words. They come after the exact matches.">✨ Related</button>
             <button class="gtm-btn" id="gtm-newtag">+ New tag</button>
             <button class="gtm-btn" id="gtm-autotag" title="Auto-tag images by keywords in their prompts">🪄 Auto-tag</button>
             <button class="gtm-btn" id="gtm-managetags" title="Rename, delete, or merge tags">🗂 Manage</button>
@@ -2578,6 +2707,7 @@
             <span id="gtm-count"></span>
             <button class="gtm-btn" id="gtm-close">✕</button>
           </div>
+          <div id="gtm-scope"><span></span><button class="gtm-btn" id="gtm-scope-all">Search all images</button></div>
           <div id="gtm-bulkbar">
             <strong id="gtm-selcount">0 selected</strong>
             <select id="gtm-bulktag"></select>
@@ -2611,8 +2741,19 @@
       overlay.querySelector('#gtm-close').onclick = togglePanel;
       overlay.querySelector('#gtm-autotag').onclick = openAutoTagModal;
       overlay.querySelector('#gtm-managetags').onclick = openManageTagsModal;
-      overlay.querySelector('#gtm-search').addEventListener('input', e => { query = e.target.value; page = 0; render(); });
-      overlay.querySelector('#gtm-refresh').onclick = async (e) => {
+      overlay.querySelector('#gtm-search').addEventListener('input', e => {
+        // A new search covers everything. A tag left selected from earlier would
+        // hide most matches; picking one while searching narrows the results.
+        if (!query.trim() && e.target.value.trim()) activeFilter = '__all__';
+        query = e.target.value; page = 0;
+        related.request(query); render();
+      });
+      overlay.querySelector('#gtm-scope-all').onclick = () => { activeFilter = '__all__'; page = 0; render(); };
+      relatedSwitch.bind(overlay.querySelector('#gtm-related'), () => {
+        page = 0;
+        related.request(query);
+        if (panelOpen) render();
+      });      overlay.querySelector('#gtm-refresh').onclick = async (e) => {
         const b = e.currentTarget; b.classList.add('gtm-busy');
         try { await refreshFolders(); } catch (err) { alert('Could not reload tags: ' + err.message); }
         b.classList.remove('gtm-busy');
@@ -2741,7 +2882,14 @@
       if (page >= pages) page = pages - 1;
       const slice = list.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
 
-      elCount.textContent = `${list.length} image${list.length === 1 ? '' : 's'}`;
+      const searching = !!query.trim();
+      elCount.textContent = searching ? matchCountText(exactCount, list.length, related.state(query))
+        : `${list.length.toLocaleString()} image${list.length === 1 ? '' : 's'}`;      const scopeBar = document.getElementById('gtm-scope');
+      const narrowed = searching && activeFilter !== '__all__';
+      scopeBar.classList.toggle('show', narrowed);
+      if (narrowed) scopeBar.querySelector('span').textContent = 'Only searching in "' +
+        (activeFilter === '__untagged__' ? 'Untagged' : folderById.get(activeFilter)?.name || 'this tag') + '".';
+      const relatedIds = new Set(list.slice(exactCount).map(p => p.id));
       document.getElementById('gtm-selcount').textContent = `${selected.size} selected`;
 
       const prompts = promptIndex(allPosts);
@@ -2751,7 +2899,8 @@
         card.className = 'gtm-card' + (selected.has(p.id) ? ' sel' : '');
         const thumb = p.thumbnail || p.mediaUrl || '';
         const names = [...(postFolders.get(p.id) || [])].map(fid => folderById.get(fid)?.name).filter(Boolean);
-        const badges = names.map(n => `<span class="gtm-badge">${esc(n)}</span>`).join('');
+        const badges = (relatedIds.has(p.id) ? '<span class="gtm-badge rel" title="Found by Grok\'s own search; its prompt doesn\'t use your words">related</span>' : '') +
+          names.map(n => `<span class="gtm-badge">${esc(n)}</span>`).join('');
         card.innerHTML = `
           ${selectMode ? `<input type="checkbox" class="gtm-checkbox" ${selected.has(p.id) ? 'checked' : ''}>` : ''}
           <button class="gtm-tagbtn" title="Tag this image">🏷</button>
@@ -4764,7 +4913,7 @@ Generate new images, save them, then click again.`);
       overlay.id = 'grokset-overlay';
       overlay.innerHTML =
         '<div id="grokset-panel" role="dialog" aria-label="Toolkit settings">' +
-          '<h2>⚙️ Toolkit Settings</h2>' +
+          '<h2>⚙️ Toolkit Settings' + (typeof GM_info !== 'undefined' && GM_info.script ? ' <small style="font-weight:400;opacity:.6">v' + GM_info.script.version + '</small>' : '') + '</h2>' +
           '<p class="grokset-sub">Changes apply after you reload the page.</p>' +
           '<div id="grokset-fields">' +
             FIELDS.map(f =>
