@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grok Imagine Toolkit
 // @namespace    https://grok.com/
-// @version      2.1.0
+// @version      2.4.0
 // @description  All-in-one toolkit for Grok Imagine: prompt search of your saved images, tag (folder) manager with rename/delete/merge and auto-tagging, bulk favorites downloader with ZIP export, a saved-prompts library with templates, a stats dashboard, and selectable dock styles.
 // @author       You
 // @match        https://grok.com/*
@@ -50,7 +50,7 @@
       s.id = 'grok-toolkit-dock-styles';
       s.textContent = `
         #grok-toolkit-dock {
-          position: fixed; right: 20px; bottom: 20px; z-index: 2147483640;
+          position: fixed; right: 20px; bottom: var(--grok-dock-bottom, 20px); z-index: 2147483640;
           display: flex; flex-direction: column-reverse; align-items: flex-end;
           gap: 14px; pointer-events: none;
         }
@@ -134,7 +134,7 @@
            than the icon-display rule above, so it wins when not expanded. */
         #grok-toolkit-dock.style-compact:not(.expanded) > *:not(#grok-toolkit-toggle) { display: none !important; }
         /* Downloader popover (compact only; element only exists in compact) */
-        #grokdl-panel { position: fixed; right: 16px; bottom: 76px; z-index: 2147483000; display: none; }
+        #grokdl-panel { position: fixed; right: 16px; bottom: calc(var(--grok-dock-bottom, 20px) + 56px); z-index: 2147483000; display: none; }
         #grokdl-panel.open { display: block; }
         #grokdl-panel > #grokdl-v16 {
           display: flex !important; flex-direction: column !important; gap: 7px !important;
@@ -173,7 +173,38 @@
       dock.style.display = /\/imagine\/post\//.test(p || location.pathname) ? 'none' : '';
     });
 
+    // Grok's prompt box floats along the bottom and grows as you type. Keep the
+    // dock clear of it (its Submit button is in the corner the dock would cover).
+    positionDock();
+    window.addEventListener('resize', positionDock);
+    setInterval(positionDock, 500);
+
     return dock;
+  }
+
+  const DOCK_MARGIN = 20;    // px from the window's bottom/right edges
+  const DOCK_WIDTH  = 240;   // widest the dock gets when expanded
+  function positionDock() {
+    let bottom = DOCK_MARGIN;
+    const editor = document.querySelector('.ProseMirror[contenteditable="true"]');
+    // The prompt box is the nearest ancestor that also holds its row of buttons.
+    let box = editor && editor.parentElement;
+    while (box && box !== document.body && box.querySelectorAll('button').length < 3) box = box.parentElement;
+    if (box && box !== document.body) {
+      const r = box.getBoundingClientRect();
+      const overlapsX = r.right > window.innerWidth - DOCK_MARGIN - DOCK_WIDTH;
+      const overlapsY = r.bottom > window.innerHeight - DOCK_MARGIN - 60 && r.top < window.innerHeight;
+      // Ignore anything too tall to be the prompt box, or the dock would leave the screen.
+      if (r.width && overlapsX && overlapsY && r.height < window.innerHeight * 0.6) {
+        bottom = Math.round(window.innerHeight - r.top + 12);
+      }
+    }
+    // Never push an expanded dock off the top of the window.
+    const dockEl = document.getElementById('grok-toolkit-dock');
+    if (dockEl) bottom = Math.max(DOCK_MARGIN, Math.min(bottom, window.innerHeight - dockEl.offsetHeight - 8));
+    const value = bottom + 'px';
+    const root = document.documentElement.style;
+    if (root.getPropertyValue('--grok-dock-bottom') !== value) root.setProperty('--grok-dock-bottom', value);
   }
 
   // ─── Shared SPA path watcher ─────────────────────────────────────────────
@@ -202,7 +233,7 @@
         #grok-toast-wrap { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
           z-index: 2147483647; display: flex; flex-direction: column; gap: 8px; align-items: center;
           pointer-events: none; font-family: system-ui, -apple-system, sans-serif; }
-        .grok-toast { pointer-events: auto; min-width: 200px; max-width: 420px;
+        .grok-toast { min-width: 200px; max-width: 420px;
           background: rgba(15,18,22,0.97); color: #e7e9ea; border: 1px solid #2f3336;
           border-left: 3px solid #0ea5e9; border-radius: 10px; padding: 11px 16px; font-size: 13px;
           line-height: 1.4; box-shadow: 0 8px 28px rgba(0,0,0,0.5); backdrop-filter: blur(8px);
@@ -323,50 +354,37 @@
   const BACKUP_STORE   = 'posts';
 
   // Read every record out of the search index (empty array if none / unavailable).
-  function backupReadIndex() {
+  async function backupReadIndex() {
+    let db;
+    try { db = await openIndexDB(); } catch (_) { return []; }
     return new Promise(resolve => {
-      let req;
-      try { req = indexedDB.open(BACKUP_DB_NAME); } catch (_) { resolve([]); return; }
-      req.onerror = () => resolve([]);
-      req.onsuccess = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(BACKUP_STORE)) { db.close(); resolve([]); return; }
-        try {
-          const g = db.transaction(BACKUP_STORE, 'readonly').objectStore(BACKUP_STORE).getAll();
-          g.onsuccess = () => { resolve(g.result || []); db.close(); };
-          g.onerror   = () => { resolve([]); db.close(); };
-        } catch (_) { resolve([]); db.close(); }
-      };
+      try {
+        const g = db.transaction(BACKUP_STORE, 'readonly').objectStore(BACKUP_STORE).getAll();
+        g.onsuccess = () => { resolve(g.result || []); db.close(); };
+        g.onerror   = () => { resolve([]); db.close(); };
+      } catch (_) { resolve([]); db.close(); }
     });
   }
 
   // Merge records back into the search index, creating the DB/store if needed.
-  // Mirrors the search module's schema (store 'posts', keyPath 'id', createTime index).
-  function backupWriteIndex(records) {
+  async function backupWriteIndex(records) {
+    if (!Array.isArray(records) || !records.length) return 0;
+    const db = await openIndexDB();
     return new Promise((resolve, reject) => {
-      if (!Array.isArray(records) || !records.length) { resolve(0); return; }
-      let req;
-      try { req = indexedDB.open(BACKUP_DB_NAME, 1); } catch (e) { reject(e); return; }
-      req.onupgradeneeded = e => {
-        const db = e.target.result;
-        if (!db.objectStoreNames.contains(BACKUP_STORE)) {
-          const store = db.createObjectStore(BACKUP_STORE, { keyPath: 'id' });
-          store.createIndex('createTime', 'createTime', { unique: false });
+      try {
+        const tx = db.transaction(BACKUP_STORE, 'readwrite');
+        const store = tx.objectStore(BACKUP_STORE);
+        let n = 0;
+        for (const rec of records) {
+          if (!rec || rec.id == null) continue;
+          n++;
+          // A backup from an older version has no edit links: keep the ones we have.
+          const g = store.get(rec.id);
+          g.onsuccess = () => { if (g.result) addLinks(rec, g.result); store.put(rec); };
         }
-      };
-      req.onerror = () => reject(req.error);
-      req.onsuccess = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(BACKUP_STORE)) { db.close(); reject(new Error('search index store missing')); return; }
-        try {
-          const tx = db.transaction(BACKUP_STORE, 'readwrite');
-          const store = tx.objectStore(BACKUP_STORE);
-          let n = 0;
-          for (const rec of records) { if (rec && rec.id != null) { store.put(rec); n++; } }
-          tx.oncomplete = () => { resolve(n); db.close(); };
-          tx.onerror    = () => { reject(tx.error); db.close(); };
-        } catch (e) { reject(e); }
-      };
+        tx.oncomplete = () => { resolve(n); db.close(); };
+        tx.onerror    = () => { reject(tx.error); db.close(); };
+      } catch (e) { db.close(); reject(e); }
     });
   }
 
@@ -453,16 +471,408 @@
   }
 
   // ===========================================================================
-  // MODULE 1 — FAVORITES SEARCH  (verbatim; top-center, self-managed visibility)
+  // SHARED SEARCH-INDEX DATABASE
+  // Every module opens the index through here. Version 2 exists to repair
+  // databases that were created empty (without the 'posts' store) because an
+  // older release opened them before the search module had set them up.
+  // ===========================================================================
+  // Version 3 adds SYNC_STORE: which Imagine conversations are already indexed
+  // ({id, m: modifyTime}), so a long first sync can resume where it stopped.
+  const SYNC_STORE = 'convs';
+  const INDEX_DB_VERSION = 3;
+  function openIndexDB() {
+    return new Promise((resolve, reject) => {
+      let req;
+      try { req = indexedDB.open(BACKUP_DB_NAME, INDEX_DB_VERSION); } catch (e) { reject(e); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(BACKUP_STORE)) {
+          const store = db.createObjectStore(BACKUP_STORE, { keyPath: 'id' });
+          store.createIndex('createTime', 'createTime', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(SYNC_STORE)) db.createObjectStore(SYNC_STORE, { keyPath: 'id' });
+      };
+      req.onblocked = () => toast('Close or reload other Grok tabs to finish updating the search index.', 'info', 8000);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // ===========================================================================
+  // EDIT LINKS
+  // An edit or a video made from an image has its own prompt ("make it night"),
+  // which says nothing about what's in the picture. So records also carry
+  //   from:    ids of the images it was made from
+  //   history: prompts of source images that aren't in the index themselves
+  // and searches, tag filters, and auto-tag rules match the whole chain.
+  // ===========================================================================
+
+  // Merge src's links into rec. Returns true if that added anything.
+  function addLinks(rec, src) {
+    let changed = false;
+    const from = new Set(rec.from || []);
+    for (const id of src.from || []) if (id !== rec.id && !from.has(id)) { from.add(id); changed = true; }
+    const hist = new Set(rec.history || []);
+    for (const t of src.history || []) if (t && t !== rec.prompt && !hist.has(t)) { hist.add(t); changed = true; }
+    if (from.size) rec.from = [...from];
+    if (hist.size) rec.history = [...hist];
+    return changed;
+  }
+
+  // Prompt lookups over one snapshot of the index.
+  function promptIndex(posts) {
+    const byId = new Map(posts.map(p => [p.id, p]));
+    // Prompts of everything p was made from, nearest first.
+    function sources(p) {
+      const out = new Set(), seen = new Set([p.id]), queue = [p];
+      for (let i = 0; i < queue.length; i++) {
+        const cur = queue[i];
+        if (i && cur.prompt) out.add(cur.prompt);
+        for (const t of cur.history || []) out.add(t);
+        for (const id of cur.from || []) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          if (byId.has(id)) queue.push(byId.get(id));
+        }
+      }
+      out.delete(p.prompt);
+      return [...out];
+    }
+    const linked = p => !!(p.from || p.history);
+    return {
+      // What searches match against: its own prompt plus its sources' prompts.
+      text: p => linked(p) ? [p.prompt || '', ...sources(p)].join('\n') : p.prompt || '',
+      // What to show: its own prompt, or its source's when it has none of its own
+      // (videos made without a prompt store nothing, or just "--mode=normal").
+      caption: p => (p.prompt || '').replace(/--\w+=\S+/g, '').trim() ? p.prompt
+        : (linked(p) && sources(p)[0]) || p.prompt || '',
+      // Hover text: the caption plus the prompts it was made from.
+      title(p) {
+        const cap = this.caption(p), rest = linked(p) ? sources(p).filter(t => t !== cap) : [];
+        return cap + (rest.length ? '\n\nMade from: ' + rest.join('\n← ') : '');
+      },
+    };
+  }
+
+  // ===========================================================================
+  // SHARED GROK MEDIA API
+  // In late August 2026 Grok moved Imagine to a new backend:
+  //   • tags ("folders") became collections   → /rest/media/collection/*
+  //   • new images/videos became assets       → /rest/assets
+  //   • their prompts live in the chat        → /rest/app-chat/conversations/…
+  // The old /rest/media/post/list still returns everything liked BEFORE the
+  // move but nothing newer, so the toolkit reads both and merges them.
+  // Migrated tags keep their old folder id as their collection id.
+  // ===========================================================================
+  const media = (() => {
+    const ORIGIN      = 'https://grok.com';
+    const ASSET_HOST  = 'https://assets.grok.com/';
+    const ASSET_BATCH = 50;    // the server caps a lookup at about 60 results
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // GET when body is undefined, otherwise POST. Reads retry on 429/5xx and
+    // network errors; writes retry only on 429 so nothing is applied twice.
+    async function request(path, body, write = false) {
+      let err;
+      // Rate limits get more patience than real failures: they always clear.
+      for (let attempt = 0; attempt < (err && err.status === 429 ? 9 : 4); attempt++) {
+        if (attempt) await sleep(Math.min(20000, 800 * Math.pow(2, attempt - 1)));
+        let res;
+        try {
+          res = await fetch(ORIGIN + path, body === undefined
+            ? { credentials: 'same-origin' }
+            : { method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        } catch (_) {
+          err = new Error('network error');
+          if (write) break;
+          continue;
+        }
+        if (res.ok) { const txt = await res.text(); return txt ? JSON.parse(txt) : {}; }
+        err = new Error(path.split('?')[0] + ' → HTTP ' + res.status +
+          (res.status === 401 || res.status === 403 ? ' (not signed in?)' : ''));
+        err.status = res.status;
+        if (!(res.status === 429 || (!write && res.status >= 500))) break;
+      }
+      throw err;
+    }
+
+    // Did the server reject the endpoint/id itself (vs. auth, limits, network)?
+    const isUnsupported = e => e && (e.status === 400 || e.status === 404 || e.status === 405 || e.status === 501);
+
+    async function mapLimit(list, limit, fn) {
+      let next = 0;
+      const worker = async () => { while (next < list.length) { const i = next++; await fn(list[i], i); } };
+      await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker));
+    }
+
+    // Follow nextCursor to the end. Throws rather than returning a partial list,
+    // because "merge tags" deletes the source tag based on this result.
+    async function readAll(path, body, key, onPage) {
+      const out = [], seen = new Set();
+      let cursor = null;
+      while (true) {
+        const j = await request(path, cursor ? Object.assign({}, body, { cursor }) : body);
+        out.push(...(j[key] || []));
+        if (onPage) onPage(out.length);
+        cursor = j.nextCursor || null;
+        if (!cursor || seen.has(cursor)) return out;
+        seen.add(cursor);
+      }
+    }
+
+    const listCollections = () => readAll('/rest/media/collection/list', {}, 'collections');
+
+    // User tags only — the built-in "Liked" collection is excluded.
+    async function listTags() {
+      try { return (await listCollections()).filter(c => !c.isDefault); }
+      catch (e) {
+        if (!isUnsupported(e)) throw e;
+        return (await request('/rest/media/folder/list', {})).folders || [];
+      }
+    }
+
+    const collectionIds = async (collectionId, onPage) =>
+      (await readAll('/rest/media/collection/assets/list', { collectionId, limit: 100 }, 'items', onPage))
+        .map(i => String(i.assetId));
+
+    // Ids of everything in the built-in Liked collection, newest first.
+    async function likedIds(onPage) {
+      const liked = (await listCollections()).find(c => c.isDefault);
+      return liked ? collectionIds(liked.id, onPage) : [];
+    }
+
+    async function tagIds(tagId, onPage) {
+      try { return await collectionIds(tagId, onPage); }
+      catch (e) {
+        if (!isUnsupported(e)) throw e;
+        const posts = await readAll('/rest/media/post/list',
+          { limit: 40, filter: { source: 'MEDIA_POST_SOURCE_LIKED', folderId: tagId } }, 'posts', onPage);
+        return posts.map(p => String(p.id));
+      }
+    }
+
+    async function fetchAssets(ids) {
+      const found = new Map(), chunks = [];
+      for (let i = 0; i < ids.length; i += ASSET_BATCH) chunks.push(ids.slice(i, i + ASSET_BATCH));
+      await mapLimit(chunks, 3, async chunk => {
+        const q = new URLSearchParams({ pageSize: '100', includeImagineFiles: 'true' });
+        chunk.forEach(id => q.append('assetIds', id));
+        const j = await request('/rest/assets?' + q);
+        for (const a of j.assets || []) found.set(String(a.assetId), a);
+      });
+      return found;
+    }
+
+    // Ids of the images an edit, video, or video extension was made from:
+    // { imageToImage: { prompt, inputAssets: [id, …] } }
+    const inputIds = gen => Object.values(gen || {}).flatMap(g => (g && g.inputAssets) || []).map(String);
+
+    // One conversation's generated files: { prompts: Map(assetId → prompt),
+    // from: Map(assetId → source ids), assets: [full asset objects] }.
+    // A file's prompt is the nearest human
+    // message above the reply it is attached to; files the user uploaded hang off
+    // human messages and are left out.
+    async function readConversation(cid) {
+      const j = await request('/rest/app-chat/conversations/' + encodeURIComponent(cid) + '/responses');
+      const list = j.responses || [];
+      const byId = new Map(list.map(r => [r.responseId, r]));
+      const isHuman = r => /^(human|user)$/i.test(r.sender || '');
+      const prompts = new Map(), from = new Map(), assets = [];
+      for (const r of list) {
+        if (isHuman(r)) continue;
+        let up = byId.get(r.parentResponseId), hops = 0;
+        while (up && !(isHuman(up) && up.message) && ++hops < 25) up = byId.get(up.parentResponseId);
+        const text = up && isHuman(up) ? up.message || '' : '';
+        const direct = byId.get(r.parentResponseId);
+        const inputs = inputIds(r.mediaGenInput);
+        for (const id of r.fileAttachments || []) {
+          const src = inputs.filter(i => i !== String(id));
+          if (src.length) from.set(String(id), src);
+          // Sent without a prompt: the source's prompt describes it better than
+          // whatever happened to be typed earlier in the chat.
+          const own = direct && isHuman(direct) && direct.message;
+          prompts.set(String(id), (!own && src.map(i => prompts.get(i)).find(Boolean)) || text);
+        }
+        for (const a of r.fileAttachmentAssetMetadata || []) {
+          if (!a || !a.assetId) continue;
+          assets.push(a);
+          const src = inputIds(a.mediaGenInput).filter(i => i !== String(a.assetId));
+          if (src.length) from.set(String(a.assetId), src);
+        }
+      }
+      return { prompts, from, assets };
+    }
+
+    // Links for one file. Sources that won't be indexed (deleted ones) are
+    // skipped over: their prompts are kept as history and their own sources take
+    // their place.
+    function linksOf(id, conv) {
+      const gone = new Set(conv.assets.filter(a => a.isDeleted || !a.key).map(a => String(a.assetId)));
+      const from = new Set(), history = new Set(), seen = new Set([id]);
+      const visit = cur => {
+        for (const src of conv.from.get(cur) || []) {
+          if (seen.has(src)) continue;
+          seen.add(src);
+          if (!gone.has(src)) { from.add(src); continue; }
+          if (conv.prompts.get(src)) history.add(conv.prompts.get(src));
+          visit(src);
+        }
+      };
+      visit(id);
+      return { from: [...from], history: [...history] };
+    }
+
+    // Index records for every image/video generated in a conversation, liked or not.
+    async function conversationRecords(cid) {
+      let conv;
+      try { conv = await readConversation(cid); }
+      catch (e) { if (e.status === 404) return []; throw e; }   // deleted meanwhile
+      const out = new Map();
+      for (const a of conv.assets) {
+        if (a.isDeleted || !a.key || !/^(image|video)\//i.test(a.mimeType || '')) continue;
+        const rec = recordFromAsset(a, conv.prompts.get(String(a.assetId)));
+        rec.conversationId = cid;
+        addLinks(rec, linksOf(rec.id, conv));
+        out.set(rec.id, rec);
+      }
+      return [...out.values()];
+    }
+
+    // One page of Imagine conversations, most recently changed first.
+    async function conversationPage(pageToken) {
+      const q = new URLSearchParams({ pageSize: '60', kind: 'CONVERSATION_KIND_IMAGINE' });
+      if (pageToken) q.set('pageToken', pageToken);
+      const j = await request('/rest/app-chat/conversations?' + q);
+      return { list: j.conversations || [], next: j.nextPageToken || null };
+    }
+
+    // conversationId → Promise<readConversation result>
+    const promptCache = new Map();
+    function cachedConversation(cid) {
+      if (promptCache.has(cid)) return promptCache.get(cid);
+      const p = readConversation(cid).catch(e => {
+        if (e.status === 404) return { prompts: new Map(), from: new Map(), assets: [] };   // conversation deleted: no prompt to find
+        promptCache.delete(cid);
+        throw e;
+      });
+      promptCache.set(cid, p);
+      return p;
+    }
+
+    function recordFromAsset(a, prompt) {
+      const url = ASSET_HOST + a.key;
+      const isVid = /^video\//i.test(a.mimeType || '') || /\.(mp4|webm|mov)$/i.test(a.key);
+      const rec = {
+        id:         String(a.assetId),
+        postId:     String(a.assetId),
+        prompt:     prompt || '',
+        thumbnail:  a.previewImageKey ? ASSET_HOST + a.previewImageKey : (isVid ? '' : url),
+        mediaUrl:   url,
+        createTime: a.createTime || '',
+        type:       isVid ? 'video' : 'image',
+      };
+      if (a.sourceConversationId) rec.conversationId = a.sourceConversationId;
+      return rec;
+    }
+
+    function recordFromPost(p) {
+      const isVid = /VIDEO/i.test(p.mediaType || '');
+      const rec = {
+        id: String(p.id), postId: String(p.id), prompt: p.prompt || p.originalPrompt || '',
+        thumbnail: p.thumbnailImageUrl || (isVid ? '' : p.mediaUrl), mediaUrl: p.mediaUrl,
+        createTime: p.createTime || '', type: isVid ? 'video' : 'image',
+      };
+      addLinks(rec, postLinks(p));
+      return rec;
+    }
+
+    // Links of an older post, from the fields the old backend uses.
+    function postLinks(p) {
+      const o = p.originalPost || {};
+      return {
+        from: p.originalPostId ? [String(p.originalPostId)] : [],
+        history: [o.prompt || o.originalPrompt || ''],
+      };
+    }
+
+    // ids → index records (same shape the search index stores). Records whose
+    // prompt couldn't be read carry needsPrompt so the next visit retries them.
+    async function fetchRecords(ids) {
+      const assets = await fetchAssets(ids);
+      const records = new Map();
+      await mapLimit(ids, 4, async id => {
+        const a = assets.get(id);
+        if (a) {
+          if (a.isDeleted || !a.key) return;
+          let conv = null, failed = false;
+          if (a.sourceConversationId) {
+            try { conv = await cachedConversation(a.sourceConversationId); }
+            catch (e) { failed = true; console.warn('[Toolkit] prompt lookup failed', e.message); }
+          }
+          const rec = recordFromAsset(a, conv && conv.prompts.get(id));
+          if (conv) addLinks(rec, linksOf(id, conv));
+          if (failed) rec.needsPrompt = true;
+          records.set(id, rec);
+          return;
+        }
+        // Not in the new store: an older post that only the legacy API knows.
+        try {
+          const p = (await request('/rest/media/post/get', { id })).post;
+          if (p && p.mediaUrl) records.set(id, recordFromPost(p));
+        } catch (e) { if (!isUnsupported(e)) throw e; }
+      });
+      return ids.map(id => records.get(id)).filter(Boolean);
+    }
+
+    async function tagsFor(assetId) {
+      try {
+        const j = await request('/rest/media/collection/for-asset', { assetId });
+        return (j.collections || []).filter(c => !c.isDefault);
+      } catch (e) {
+        if (!isUnsupported(e)) throw e;
+        return (await request('/rest/media/post/folders', { postId: assetId })).folders || [];
+      }
+    }
+
+    async function createTag(name) {
+      const j = await request('/rest/media/collection/create', { name }, true);
+      const made = j.collection || j.assetCollection || (j.id ? j : null);
+      if (made && made.id) return Object.assign({ name }, made);
+      const found = (await listTags()).find(t => t.name === name);
+      if (!found) throw new Error('Grok did not return the new tag');
+      return found;
+    }
+
+    async function addToTag(assetId, tagId) {
+      try { return await request('/rest/media/collection/assets/add', { collectionId: tagId, assetIds: [assetId] }, true); }
+      catch (e) {
+        if (!isUnsupported(e)) throw e;
+        return request('/rest/media/post/like', { id: assetId, folderId: tagId }, true);
+      }
+    }
+
+    const renameTag = (id, name) => request('/rest/media/collection/update', { id, name }, true);
+    const deleteTag = id => request('/rest/media/collection/delete', { id }, true);
+
+    const postUrl = rec => ORIGIN + '/imagine/post/' + encodeURIComponent(rec.postId || rec.id) +
+      (rec.conversationId ? '?conversation=' + encodeURIComponent(rec.conversationId) : '');
+
+    return { request, mapLimit, listTags, likedIds, tagIds, fetchRecords, conversationPage, conversationRecords, postLinks, tagsFor, createTag, addToTag, renameTag, deleteTag, postUrl };
+  })();
+
+  // ===========================================================================
+  // MODULE 1— FAVORITES SEARCH  (verbatim; top-center, self-managed visibility)
   // ===========================================================================
   (function () {
     'use strict';
 
     const PAGE_SIZE   = settingsGet('searchPageSize');
-    const ENDPOINT    = 'https://grok.com/rest/media/post/list';
-    const DB_NAME     = 'GrokSearchIndex';
-    const DB_VERSION  = 1;
-    const STORE_NAME  = 'posts';
+    const STORE_NAME  = BACKUP_STORE;
 
     // The search bar + indexing only run on the favorites page — not the editor
     // (/imagine/post/…) or the base create page. Change this if Grok's path differs.
@@ -475,6 +885,7 @@
     let currentPage  = 0;
     let currentSort  = 'newest';
     let matchedPosts = [];
+    let prompts      = promptIndex([]);   // prompt + source-prompt lookups for the current results
     let dateFrom     = '';   // yyyy-mm-dd from the date picker (inclusive)
     let dateTo       = '';   // yyyy-mm-dd from the date picker (inclusive)
     let loaded       = false;
@@ -502,21 +913,6 @@
     const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     // ─── IndexedDB ─────────────────────────────────────────────────────────────
-    function openDB() {
-      return new Promise((resolve, reject) => {
-        const req = indexedDB.open(DB_NAME, DB_VERSION);
-        req.onupgradeneeded = e => {
-          const db = e.target.result;
-          if (!db.objectStoreNames.contains(STORE_NAME)) {
-            const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-            store.createIndex('createTime', 'createTime', { unique: false });
-          }
-        };
-        req.onsuccess = e => resolve(e.target.result);
-        req.onerror   = e => reject(e.target.error);
-      });
-    }
-
     function dbGetAll() {
       return new Promise((resolve, reject) => {
         const tx    = db.transaction(STORE_NAME, 'readonly');
@@ -539,11 +935,41 @@
 
     function dbClear() {
       return new Promise((resolve, reject) => {
-        const tx    = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req   = store.clear();
-        req.onsuccess = resolve;
-        req.onerror   = e => reject(e.target.error);
+        const tx = db.transaction([STORE_NAME, SYNC_STORE], 'readwrite');
+        tx.objectStore(STORE_NAME).clear();
+        tx.objectStore(SYNC_STORE).clear();
+        tx.oncomplete = resolve;
+        tx.onerror    = () => reject(tx.error);
+      });
+    }
+
+    // Raised when a release needs something more from every conversation, so
+    // they're all read once more. 2 = edit links (2.4.0).
+    const SYNC_VERSION = 2;
+
+    // conversation id → modifyTime at which it was last indexed
+    function dbGetSynced() {
+      return new Promise((resolve, reject) => {
+        const req = db.transaction(SYNC_STORE, 'readonly').objectStore(SYNC_STORE).getAll();
+        req.onsuccess = () => {
+          const current = req.result.filter(c => c.v === SYNC_VERSION);
+          const synced = new Map(current.map(c => [c.id, c.m]));
+          synced.upgrading = req.result.length > current.length;
+          resolve(synced);
+        };
+        req.onerror   = () => reject(req.error);
+      });
+    }
+
+    // Records and their "conversation done" marks go in one transaction, so a
+    // closed tab can't mark something as indexed that wasn't saved.
+    function dbPutSynced(posts, convs) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction([STORE_NAME, SYNC_STORE], 'readwrite');
+        posts.forEach(p => tx.objectStore(STORE_NAME).put(p));
+        convs.forEach(c => tx.objectStore(SYNC_STORE).put(Object.assign({ v: SYNC_VERSION }, c)));
+        tx.oncomplete = resolve;
+        tx.onerror    = () => reject(tx.error);
       });
     }
 
@@ -561,27 +987,150 @@
     // Set whenever a request genuinely fails (network/HTTP/parse) so callers can
     // tell a real failure apart from a clean end-of-results. Reset per run.
     let lastApiError = null;
-    function fetchPage(cursor) {
-      return new Promise(resolve => {
-        const body = { limit: 40, filter: { source: 'MEDIA_POST_SOURCE_LIKED', safeForWork: false } };
-        if (cursor) body.cursor = String(cursor);
-        GM_xmlhttpRequest({
-          method: 'POST', url: ENDPOINT,
-          headers: { 'Content-Type': 'application/json' },
-          data: JSON.stringify(body),
-          withCredentials: true,
-          onload: res => {
-            if (res.status !== 200) {
-              lastApiError = 'HTTP ' + res.status + (res.status === 401 || res.status === 403 ? ' (not signed in?)' : '');
-              console.error('[GrokSearch] API error', res.status, (res.responseText || '').slice(0, 200));
-              resolve(null); return;
+    async function fetchPage(cursor) {
+      const body = { limit: 40, filter: { source: 'MEDIA_POST_SOURCE_LIKED', safeForWork: false } };
+      if (cursor) body.cursor = String(cursor);
+      try { return await media.request('/rest/media/post/list', body); }
+      catch (e) { lastApiError = e.message; console.error('[GrokSearch] API error', e); return null; }
+    }
+
+    // Everything liked since Grok's move to the new backend. Lists the whole
+    // Liked collection each time (cheap: 100 ids per request), so an interrupted
+    // run never leaves a gap; only ids we don't have yet are looked up. Saved in
+    // batches so progress survives a closed tab.
+    async function fetchNewLibrary(statusEl) {
+      let added = 0;
+      try {
+        const ids = (await media.likedIds()).filter(id => !knownIds.has(id));
+        for (let i = 0; i < ids.length; i += 50) {
+          const recs = await media.fetchRecords(ids.slice(i, i + 50));
+          for (const r of recs) {
+            const old = allPosts.findIndex(p => p.id === r.id);
+            if (old >= 0) allPosts[old] = r;
+            else { allPosts.push(r); added++; }
+            if (!r.needsPrompt) knownIds.add(r.id);
+            knownPostIds.add(r.id);
+          }
+          if (recs.length) await dbPutMany(recs);
+          if (statusEl) statusEl.textContent = `recent likes… ${Math.min(i + 50, ids.length)}/${ids.length}`;
+        }
+      } catch (e) {
+        console.error('[GrokSearch] recent likes failed', e);
+        toast('Couldn’t index your recent likes: ' + e.message, 'error', 5000);
+      }
+      return added;
+    }
+
+    // Everything ever generated, liked or not. Likes alone miss most of a library:
+    // Grok's Saved page shows all creations, so search has to cover them too.
+    // Walks the Imagine conversations, newest change first. The first run takes a
+    // while but resumes; later runs stop at the first page with nothing changed.
+    const SYNC_COMPLETE = '__complete';   // set once a walk reached the end without failures
+    const SYNC_LEGACY   = '__legacy';     // set once the pre-move likes have their edit links
+
+    // Add edit links to likes indexed before 2.4.0. Newer records get theirs when
+    // they're first indexed. Returns how many records gained links.
+    async function linkLegacyPosts(byId, statusEl) {
+      let cursor = null, seen = 0, linked = 0;
+      const cursors = new Set();
+      while (true) {
+        const data = await fetchPage(cursor);
+        if (!data) throw new Error(lastApiError || 'request failed');
+        const changed = [];
+        for (const post of data.posts || []) {
+          for (const r of parsePostRecords(post)) {
+            const old = byId.get(r.id);
+            if (old && addLinks(old, r)) changed.push(old);
+          }
+        }
+        if (changed.length) await dbPutMany(changed);
+        linked += changed.length;
+        seen += (data.posts || []).length;
+        if (statusEl) statusEl.textContent = `linking edits to their originals… ${seen.toLocaleString()} likes`;
+        cursor = data.nextCursor || null;
+        if (!cursor || !(data.posts || []).length || cursors.has(cursor)) return linked;
+        cursors.add(cursor);
+      }
+    }
+    function syncCreations(statusEl) {
+      // One tab at a time; a second Grok tab would only double the rate limiting.
+      if (!navigator.locks) return runCreationSync(statusEl);
+      return navigator.locks.request('grok-toolkit-sync', { ifAvailable: true },
+        lock => lock ? runCreationSync(statusEl) : 0);
+    }
+    async function runCreationSync(statusEl) {
+      let added = 0, linked = 0, checked = 0, failed = 0, dirty = false;
+      try {
+        const synced   = await dbGetSynced();
+        const complete = !!synced.get(SYNC_COMPLETE);
+        const byId     = new Map(allPosts.map(p => [p.id, p]));
+        if (!complete && synced.upgrading) {
+          toast('Linking your edits and videos to the images they came from, so searches find them too. ' +
+                'This runs once and can take 10–20 minutes for a large library. Keep this tab open; if it closes, it resumes next time.', 'info', 12000);
+        } else if (!complete) {
+          toast('Adding all your Grok creations to search, including ones you never liked. ' +
+                'This can take 10–20 minutes for a large library. Keep this tab open; if it closes, it resumes next time.', 'info', 12000);
+        }
+        if (!synced.get(SYNC_LEGACY)) {
+          try {
+            linked += await linkLegacyPosts(byId, statusEl);
+            await dbPutSynced([], [{ id: SYNC_LEGACY, m: '1' }]);
+          } catch (e) { console.warn('[GrokSearch] older likes not linked yet; will retry', e.message); }
+        }
+        let token = null;
+        while (true) {
+          const page = await media.conversationPage(token);
+          const todo = page.list.filter(c => synced.get(c.conversationId) !== (c.modifyTime || ''));
+          if (complete && !todo.length) break;
+          if (complete && !dirty) await dbPutSynced([], [{ id: SYNC_COMPLETE, m: '' }]);   // until this run finishes
+          dirty = true;
+
+          const recs = [], changed = [], convs = [];
+          await media.mapLimit(todo, 3, async c => {
+            try {
+              for (const r of await media.conversationRecords(c.conversationId)) {
+                const old = byId.get(r.id);
+                if (old && !old.needsPrompt) {
+                  if (addLinks(old, r)) { changed.push(old); linked++; }
+                  continue;
+                }
+                if (old) {            // its prompt couldn't be read before
+                  delete old.needsPrompt;
+                  changed.push(Object.assign(old, r));
+                } else {
+                  byId.set(r.id, r);
+                  recs.push(r);
+                }
+                knownIds.add(r.id);
+              }
+              convs.push({ id: c.conversationId, m: c.modifyTime || '' });
+            } catch (e) {
+              failed++;
+              console.warn('[GrokSearch] conversation skipped', e.message);
             }
-            try { resolve(JSON.parse(res.responseText)); }
-            catch (e) { lastApiError = 'unreadable response'; console.error('[GrokSearch] JSON parse error', e); resolve(null); }
-          },
-          onerror: () => { lastApiError = 'network error'; resolve(null); },
-        });
-      });
+          });
+          await dbPutSynced(recs.concat(changed), convs);
+          for (const r of recs) { allPosts.push(r); knownPostIds.add(r.id); added++; }
+          checked += page.list.length;
+          if (statusEl) statusEl.textContent = (synced.upgrading && !complete ? 'linking edits to their originals…' : `adding all creations… +${added.toLocaleString()}`) +
+            ` (${checked.toLocaleString()} chats checked)`;
+
+          token = page.next;
+          if (!token || !page.list.length) break;
+        }
+        if (dirty && !failed) await dbPutSynced([], [{ id: SYNC_COMPLETE, m: '1' }]);
+        if (failed) toast(`${failed} Grok conversation(s) couldn’t be read. They’ll be retried on your next visit.`, 'error', 6000);
+        else if (!complete) toast(`Search now covers all your creations, including edits and videos made from them: ${allPosts.length.toLocaleString()} items.`, 'success', 6000);
+      } catch (e) {
+        console.error('[GrokSearch] creation sync failed', e);
+        toast('Couldn’t finish adding your creations to search: ' + e.message + '. It will continue on your next visit.', 'error', 7000);
+      }
+      if ((added || linked) && activeFilters()) {     // refresh what's on screen, staying on the same page
+        const page = currentPage;
+        applyFilter();
+        if (matchedPosts.length && page) { currentPage = page; showResults(); }
+      }
+      return added;
     }
 
     // A liked post is the ROOT of a tree: it has its own media, plus a
@@ -607,7 +1156,7 @@
       const walked = new Set();      // cycle guard for the childPosts tree
       let n = 0;
 
-      const walk = (item, inheritedPrompt) => {
+      const walk = (item, inheritedPrompt, parentId) => {
         if (!item) return;
         const wid = String(item.id ?? '');
         if (wid && walked.has(wid)) return;      // already processed this node
@@ -624,7 +1173,7 @@
           if (!id || seenIds.has(id)) id = rootId + ':' + n;
           if (!seenIds.has(id)) {
             seenIds.add(id); n++;
-            out.push({
+            const rec = {
               id,
               postId:     rootId,                 // card link always opens the liked root post
               prompt,
@@ -632,15 +1181,18 @@
               mediaUrl:   url,
               createTime: item.createTime || post.createTime || '',
               type:       isVid ? 'video' : 'image',
-            });
+            };
+            addLinks(rec, media.postLinks(item));
+            addLinks(rec, { from: parentId ? [parentId] : [], history: [inheritedPrompt] });
+            out.push(rec);
           }
         }
 
         // Recurse into the whole tree. Children carry their own prompt but fall
         // back to the inherited one if a node happens to lack it.
-        for (const c of (item.childPosts ?? item.children ?? item.mediaList ?? item.media ?? [])) walk(c, prompt);
-        for (const c of (item.images ?? [])) walk(c, prompt);
-        for (const c of (item.videos ?? [])) walk(c, prompt);
+        for (const c of (item.childPosts ?? item.children ?? item.mediaList ?? item.media ?? [])) walk(c, prompt, wid);
+        for (const c of (item.images ?? [])) walk(c, prompt, wid);
+        for (const c of (item.videos ?? [])) walk(c, prompt, wid);
       };
 
       walk(post, '');
@@ -688,7 +1240,7 @@
         await dbPutMany(newPosts);
       }
 
-      return newCount;
+      return newCount + await fetchNewLibrary(statusEl);
     }
 
     // ─── Full index: serial fetch with no artificial delay ───────────────────
@@ -724,8 +1276,11 @@
       });
       for (const p of allFetched) allPosts.push(p);
 
-      if (lastApiError && allFetched.length === 0) {
-        toast('Couldn’t build search index: ' + lastApiError, 'error');
+      if (lastApiError) {
+        toast(allFetched.length === 0
+          ? 'Couldn’t build search index: ' + lastApiError
+          : `Indexing stopped early after ${allFetched.length.toLocaleString()} items (${lastApiError}). Click ↻ Rebuild index to try again.`,
+          'error', 8000);
       }
 
       // Save to IndexedDB in chunks to avoid long transactions
@@ -735,7 +1290,10 @@
         if (statusEl) statusEl.textContent = `saving… ${Math.min(i + chunkSize, allFetched.length)}/${allFetched.length}`;
       }
 
-      return allFetched.length;
+      // These records were just built with their edit links.
+      if (!lastApiError) await dbPutSynced([], [{ id: SYNC_LEGACY, m: '1' }]);
+
+      return allFetched.length + await fetchNewLibrary(statusEl);
     }
 
     // ─── Main loader ───────────────────────────────────────────────────────────
@@ -745,7 +1303,7 @@
       const statusEl = document.getElementById('grok-stamp-status');
 
       try {
-        db = await openDB();
+        db = await openIndexDB();
       } catch (e) {
         console.error('[GrokSearch] IndexedDB failed:', e);
         if (statusEl) statusEl.textContent = 'DB error';
@@ -753,6 +1311,7 @@
         return;
       }
 
+      try {
       const cached = await dbGetAll();
 
       if (cached.length > 0) {
@@ -761,7 +1320,7 @@
         for (const p of cached) {
           if (seen.has(p.id)) continue;
           seen.add(p.id);
-          knownIds.add(p.id);
+          if (!p.needsPrompt) knownIds.add(p.id);   // otherwise look it up again below
           knownPostIds.add(String(p.postId || p.id));   // legacy records: id WAS the post id
           allPosts.push(p);
         }
@@ -808,7 +1367,17 @@
       // index is loaded and the bar is ready.
       const pending = takePendingSearch();
       if (pending) applySearchIntent(pending);
-      indexing = false;
+      else if (activeFilters()) applyFilter();   // include what was just indexed
+
+      // Search is usable from here on; the rest of the library fills in behind it.
+      const more = await syncCreations(statusEl);
+      if (statusEl) statusEl.textContent = more ? `+${more.toLocaleString()} (${allPosts.length.toLocaleString()} total)` : 'up to date';
+      } catch (e) {
+        console.error('[GrokSearch] indexing failed', e);
+        toast('Search indexing failed: ' + e.message, 'error', 6000);
+      } finally {
+        indexing = false;
+      }
     }
 
     // Drive the search bar programmatically (used by the dashboard bridge).
@@ -838,6 +1407,9 @@
 
     // ─── Results grid ──────────────────────────────────────────────────────────
     function getGrokGrid() {
+      // Current layout: a virtualized role="list" of role="listitem" cards.
+      const link = document.querySelector('[role="listitem"] a[href*="/imagine/post/"]');
+      if (link) return link.closest('[role="list"]');
       // Full view uses masonry cards; Compact view uses a different class, so
       // fall back to any "media-post" card before walking up to the container.
       const card = document.querySelector('[class*="media-post-masonry-card"]')
@@ -863,7 +1435,9 @@
       // never behind Grok's chrome). Fallback: also hide Grok's own grid so
       // nothing shows through even if the overlay is ever covered.
       const nativeGrid = getGrokGrid();
-      if (nativeGrid) nativeGrid.style.display = 'none';
+      // visibility, not display: collapsing the grid would bring its end into
+      // view and make Grok keep loading more pages behind the overlay.
+      if (nativeGrid) nativeGrid.style.visibility = 'hidden';
 
       let container = document.getElementById('grok-results-grid');
       if (!container) {
@@ -878,11 +1452,13 @@
       // right-click → "Copy link" all work natively, with no JS click handler.
       container.innerHTML = page.map(post => `
         <a class="grok-result-card"
-           href="https://grok.com/imagine/post/${encodeURIComponent(post.postId || post.id)}"
+           href="${escapeHtml(media.postUrl(post))}"
            target="_blank" rel="noopener"
-           title="${escapeHtml(post.prompt)}">
-          <img src="${escapeHtml(post.thumbnail)}" alt="${escapeHtml(post.prompt)}" loading="lazy" />
-          <div class="grok-result-prompt">${escapeHtml(post.prompt)}</div>
+           title="${escapeHtml(prompts.title(post))}">
+          ${!post.thumbnail && post.type === 'video'
+            ? `<video src="${escapeHtml(post.mediaUrl)}" muted playsinline preload="metadata"></video>`
+            : `<img src="${escapeHtml(post.thumbnail || post.mediaUrl)}" alt="${escapeHtml(prompts.caption(post))}" loading="lazy" />`}
+          <div class="grok-result-prompt">${escapeHtml(prompts.caption(post))}</div>
         </a>
       `).join('');
 
@@ -897,7 +1473,7 @@
       const container = document.getElementById('grok-results-grid');
       if (container) container.style.display = 'none';
       const nativeGrid = getGrokGrid();
-      if (nativeGrid) nativeGrid.style.display = '';
+      if (nativeGrid) nativeGrid.style.visibility = '';
       updatePager();
     }
 
@@ -922,11 +1498,12 @@
         new RegExp('\\b' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
       );
 
+      prompts = promptIndex(allPosts);   // rebuilt per search: indexing may have added records
       const fromTs = dateFrom ? new Date(dateFrom + 'T00:00:00').getTime() : null;
       const toTs   = dateTo   ? new Date(dateTo   + 'T23:59:59.999').getTime() : null;
 
       matchedPosts = allPosts.filter(post => {
-        const p = (post.prompt || '').toLowerCase();
+        const p = matchers.length ? prompts.text(post).toLowerCase() : '';
         if (!matchers.every(re => re.test(p))) return false;
         if (fromTs !== null || toTs !== null) {
           const t = toTimestamp(post.createTime);
@@ -1028,7 +1605,7 @@
           font-size: 11px; color: rgba(255,255,255,0.4);
           white-space: nowrap; font-variant-numeric: tabular-nums; flex-shrink: 0;
         }
-        #grok-stamp-status { font-size: 10px; color: rgba(255,255,255,0.22); white-space: nowrap; flex-shrink: 0; }
+        #grok-stamp-status { font-size: 11px; color: rgba(255,255,255,0.65); white-space: nowrap; flex-shrink: 0; }
         #grok-search-clear {
           background: none; border: none; cursor: pointer; color: rgba(255,255,255,0.3);
           padding: 2px; border-radius: 4px; display: none; align-items: center;
@@ -1097,6 +1674,7 @@
           background: rgba(8,8,12,0.98);
           backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
           grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+          grid-auto-rows: max-content; align-content: start; /* or rows shrink to fit the overlay and crop the cards */
           gap: 12px; padding: 16px 24px 32px;
           box-sizing: border-box;
         }
@@ -1107,7 +1685,7 @@
           transition: transform 0.2s, box-shadow 0.2s;
         }
         .grok-result-card:hover { transform: scale(1.03); box-shadow: 0 8px 32px rgba(0,0,0,0.5); }
-        .grok-result-card img { width: 100%; display: block; border-radius: 12px; aspect-ratio: 3/4; object-fit: cover; }
+        .grok-result-card img, .grok-result-card video { width: 100%; display: block; border-radius: 12px; aspect-ratio: 3/4; object-fit: cover; }
         .grok-result-prompt {
           position: absolute; bottom: 0; left: 0; right: 0;
           background: linear-gradient(transparent, rgba(0,0,0,0.85));
@@ -1239,7 +1817,7 @@
           id: p.id,
           prompt: p.prompt || '',
           createTime: p.createTime || '',
-          url: `https://grok.com/imagine/post/${encodeURIComponent(p.id)}`,
+          url: media.postUrl(p),
           mediaUrl: p.mediaUrl || p.thumbnail || '',
         }));
         const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
@@ -1257,14 +1835,16 @@
         indexing = true;
         const statusEl = document.getElementById('grok-stamp-status');
         try {
+          if (!db) db = await openIndexDB();
           await dbClear();
           allPosts.length = 0;
           knownIds.clear();
           knownPostIds.clear();
           matchedPosts = [];
           loaded = false;
-          const count = await fetchFullIndex(statusEl);
+          let count = await fetchFullIndex(statusEl);
           loaded = true;
+          count += await syncCreations(statusEl);
           toast(`Rebuilt index: ${count.toLocaleString()} media item(s).`, 'success', 5000);
           if (activeFilters()) { currentPage = 0; applyFilter(); }
         } catch (e) {
@@ -1286,9 +1866,12 @@
       });
 
       document.addEventListener('keydown', e => {
+        if (!isFavoritesPage()) return;   // the bar is hidden elsewhere: leave Ctrl+F and arrows alone
         if ((e.metaKey || e.ctrlKey) && e.key === 'f') { e.preventDefault(); input.focus(); input.select(); }
         if (e.key === 'Escape' && document.activeElement === input) input.blur();
-        if (currentQuery && document.activeElement !== input) {
+        const typing = e.target instanceof Element &&
+          (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName));
+        if (currentQuery && !typing) {
           if (e.key === 'ArrowRight') { e.preventDefault(); currentPage++; showResults(); }
           if (e.key === 'ArrowLeft')  { e.preventDefault(); currentPage--; showResults(); }
         }
@@ -1351,10 +1934,7 @@
 
     // ─── Config ────────────────────────────────────────────────────────────────
     // Read-only source for the searchable grid: the index your favorites-search script builds.
-    const SEARCH_DB    = 'GrokSearchIndex';
-    const SEARCH_STORE = 'posts';
     const PAGE_SIZE    = 24;
-    const ORIGIN       = 'https://grok.com';
 
     // ─── State ───────────────────────────────────────────────────────────────────
     let allPosts      = [];            // [{ id, prompt, thumbnail, mediaUrl, createTime }] from local index
@@ -1372,32 +1952,19 @@
     let selected     = new Set();
     let panelOpen    = false;
 
-    // ─── Grok REST API (same-origin, cookies sent automatically) ─────────────────
-    async function api(path, body) {
-      const res = await fetch(ORIGIN + path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body || {}),
-        credentials: 'same-origin',
-      });
-      if (!res.ok) throw new Error(`${path} → HTTP ${res.status}`);
-      const txt = await res.text();
-      return txt ? JSON.parse(txt) : {};
-    }
-
-    const apiFolderList   = ()             => api('/rest/media/folder/list', {});
-    const apiFolderCreate = (name)         => api('/rest/media/folder/create', { name });
-    const apiPostFolders  = (postId)       => api('/rest/media/post/folders', { postId });
-    const apiAddToFolder  = (postId, fid)  => api('/rest/media/post/like', { id: postId, folderId: fid });
-    // Confirmed live (empty-body probes + throwaway-tag tests):
-    //   folder/update {id, name} → 200 returns updated folder (rename)
-    //   folder/delete {id}       → 200 {} (deletes the tag only, NOT the images)
-    const apiFolderUpdate = (id, name)     => api('/rest/media/folder/update', { id, name });
-    const apiFolderDelete = (id)           => api('/rest/media/folder/delete', { id });
+    // ─── Grok API (see the shared media layer) ───────────────────────────────────
+    // "Folder" is this module's historical name for a tag (now a Grok collection).
+    const apiFolderList   = async ()       => ({ folders: await media.listTags() });
+    const apiFolderCreate = async (name)   => ({ folder: await media.createTag(name) });
+    const apiPostFolders  = async (postId) => ({ folders: await media.tagsFor(postId) });
+    const apiAddToFolder  = (postId, fid)  => media.addToTag(postId, fid);
+    const apiFolderUpdate = (id, name)     => media.renameTag(id, name);
+    const apiFolderDelete = (id)           => media.deleteTag(id);
 
     // ─── Smart auto-tagging ──────────────────────────────────────────────────
     // Rule-based. Each line: "Tag name: keyword1, keyword2, …". A post matches a
-    // rule when its prompt contains any keyword (word-boundary, case-insensitive).
+    // rule when its prompt, or the prompt of an image it was made from, contains
+    // any keyword (word-boundary, case-insensitive).
     // Preview is index-only (safe, no writes); Apply reuses the same folder API
     // as manual bulk-tagging — rate-limited and skipping posts already in a tag.
     const AUTOTAG_KEY       = 'grok_autotag_rules';
@@ -1438,8 +2005,9 @@
     function computeAutotagMatches(rules) {
       const compiled = rules.map(r => ({ tag: r.tag, res: compileKeywords(r.keywords) }));
       const perRule = compiled.map(c => ({ tag: c.tag, ids: [] }));
+      const prompts = promptIndex(allPosts);
       for (const p of allPosts) {
-        const prompt = p.prompt || '';
+        const prompt = prompts.text(p);
         compiled.forEach((c, idx) => { if (c.res.some(re => re.test(prompt))) perRule[idx].ids.push(p.id); });
       }
       return perRule;
@@ -1468,8 +2036,10 @@
         let fid;
         try { fid = await ensureFolder(tag); foldersTouched++; }
         catch (e) { onStatus(`❌ Could not create tag "${tag}": ${e.message}`); failed += ids.length; continue; }
-        if (!folderMembers.has(fid)) folderMembers.set(fid, new Set());
-        const members = folderMembers.get(fid);
+        // Learn what's really in the tag first, so already-tagged images are skipped.
+        let members;
+        try { members = await loadFolderMembers(fid); }
+        catch (e) { onStatus(`❌ Could not read tag "${tag}": ${e.message}`); failed += ids.length; continue; }
         let n = 0;
         for (const id of ids) {
           if (autotagAbort) break;
@@ -1828,23 +2398,26 @@
       if (!membersLoaded && !membersLoading) loadAllMembersInBackground().then(() => { if (document.body.contains(ov)) renderList(); });
     }
 
-    // Page through a folder's members, collecting post IDs.
+    // Every item id in a tag. Throws if any page fails, so callers never act on
+    // a partial list.
     async function fetchFolderMemberIds(folderId) {
-      const ids = new Set();
-      let cursor = null, guard = 0;
-      do {
-        const body = { limit: 120, filter: { source: 'MEDIA_POST_SOURCE_LIKED', folderId, safeForWork: false } };
-        if (cursor) body.cursor = cursor;
-        const j = await api('/rest/media/post/list', body);
-        const posts = j.posts || [];
-        for (const p of posts) if (p && p.id) ids.add(p.id);
-        cursor = j.nextCursor || null;
-        if (!cursor && posts.length === 120) {            // fallback: oldest createTime as ms cursor
-          const ts = posts.map(p => Date.parse(p.createTime)).filter(n => !isNaN(n));
-          cursor = ts.length ? String(Math.min(...ts)) : null;
-        }
-      } while (cursor && ++guard < 80);
-      return ids;
+      return new Set(await media.tagIds(folderId));
+    }
+
+    // Tagged items that aren't in the local index (tagged but never liked) would
+    // be counted in the sidebar yet missing from the grid. Look them up and add
+    // them to the index.
+    async function indexMissingMembers() {
+      const have = new Set(allPosts.map(p => p.id));
+      const missing = [...postFolders.keys()].filter(id => !have.has(id));
+      for (let i = 0; i < missing.length; i += 50) {
+        const recs = (await media.fetchRecords(missing.slice(i, i + 50))).filter(r => !have.has(r.id));
+        if (!recs.length) continue;
+        recs.forEach(r => have.add(r.id));
+        allPosts = allPosts.concat(recs);
+        await backupWriteIndex(recs);
+        if (panelOpen) render();
+      }
     }
 
     async function loadFolderMembers(folderId) {
@@ -1870,6 +2443,9 @@
       membersLoaded = true;
       membersLoading = false;
       if (panelOpen) { renderSidebar(); render(); }
+      if (allPosts.length) {
+        indexMissingMembers().catch(e => console.error('[Tag Manager] missing members', e));
+      }
     }
 
     function rebuildFolderIndex() {
@@ -1893,25 +2469,11 @@
     }
 
     // ─── IndexedDB: read the favorites-search index (read-only) ──────────────────
-    async function dbExists(name) {
-      if (indexedDB.databases) { try { return (await indexedDB.databases()).some(d => d.name === name); } catch (e) { return true; } }
-      return true;
-    }
-    function openExisting(name) {
-      return new Promise((res, rej) => { const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-    }
-    async function readAllPosts() {
-      if (!(await dbExists(SEARCH_DB))) return null;
-      const db = await openExisting(SEARCH_DB);
-      if (!db.objectStoreNames.contains(SEARCH_STORE)) { db.close(); return null; }
-      const posts = await new Promise((res, rej) => {
-        const tx = db.transaction(SEARCH_STORE, 'readonly');
-        const r = tx.objectStore(SEARCH_STORE).getAll();
-        r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error);
-      });
-      db.close();
-      return posts;
-    }
+    // Newest first, like the search page (the database returns them in id order).
+    const readAllPosts = async () => {
+      const time = p => Date.parse(p.createTime) || 0;
+      return (await backupReadIndex()).sort((a, b) => time(b) - time(a));
+    };
 
     // ─── Filtering ──────────────────────────────────────────────────────────────
     function getFiltered() {
@@ -1928,7 +2490,8 @@
         // Word-boundary match (\b) so "mage" matches "mage"/"mages" but not the
         // "mage" inside "image". Prefix-anchored so partial typing still works.
         const matchers = terms.map(t => new RegExp('\\b' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-        list = list.filter(p => { const hay = (p.prompt || '').toLowerCase(); return matchers.every(re => re.test(hay)); });
+        const prompts = promptIndex(allPosts);
+        list = list.filter(p => { const hay = prompts.text(p).toLowerCase(); return matchers.every(re => re.test(hay)); });
       }
       return list;
     }
@@ -1966,10 +2529,10 @@
       .gtm-side-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .gtm-side-count { opacity: .65; font-size: 12px; }
       .gtm-side-item.active .gtm-side-count { opacity: .85; }
-      #gtm-grid { flex: 1; overflow-y: auto; padding: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px,1fr)); gap: 12px; align-content: start; }
+      #gtm-grid { flex: 1; overflow-y: auto; padding: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px,1fr)); grid-auto-rows: max-content; gap: 12px; align-content: start; }
       .gtm-card { position: relative; background: #1c1f23; border: 1px solid #2f3336; border-radius: 10px; overflow: hidden; cursor: pointer; }
       .gtm-card.sel { outline: 3px solid #1d9bf0; outline-offset: -3px; }
-      .gtm-card img { width: 100%; aspect-ratio: 1/1; object-fit: cover; display: block; background: #0c0e10; }
+      .gtm-card img, .gtm-card video { width: 100%; aspect-ratio: 1/1; object-fit: cover; display: block; background: #0c0e10; }
       .gtm-card .gtm-prompt { font-size: 11px; line-height: 1.35; padding: 7px 8px; color: #b9bdc2; max-height: 48px; overflow: hidden; }
       .gtm-badges { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 8px; }
       .gtm-badge { font-size: 10px; background: #21364a; color: #8fc7ff; border-radius: 999px; padding: 2px 7px; }
@@ -2105,11 +2668,16 @@
       overlay.querySelector('#gtm-clearsel').onclick = () => { selected.clear(); render(); };
     }
 
-    function togglePanel() {
+    async function togglePanel() {
       panelOpen = !panelOpen;
       document.getElementById('gtm-overlay').classList.toggle('open', panelOpen);
       if (panelOpen) {
         refreshTagSelectors(); render();
+        // Pick up anything indexed since the page loaded (e.g. the first index).
+        const fresh = await readAllPosts();
+        if (fresh.length) allPosts = fresh;
+        if (!panelOpen) return;
+        render();
         // Kick off the member sweep the first time the panel is opened (deferred
         // from page load). Guarded so it runs once and not while already running.
         if (!membersLoaded && !membersLoading) loadAllMembersInBackground();
@@ -2176,6 +2744,7 @@
       elCount.textContent = `${list.length} image${list.length === 1 ? '' : 's'}`;
       document.getElementById('gtm-selcount').textContent = `${selected.size} selected`;
 
+      const prompts = promptIndex(allPosts);
       elGrid.innerHTML = '';
       for (const p of slice) {
         const card = document.createElement('div');
@@ -2186,14 +2755,16 @@
         card.innerHTML = `
           ${selectMode ? `<input type="checkbox" class="gtm-checkbox" ${selected.has(p.id) ? 'checked' : ''}>` : ''}
           <button class="gtm-tagbtn" title="Tag this image">🏷</button>
-          <img loading="lazy" src="${esc(thumb)}" onerror="this.style.opacity=.25">
-          <div class="gtm-prompt" title="${esc(p.prompt || '')}">${esc((p.prompt || '').slice(0, 120) || '(no prompt)')}</div>
+          ${!p.thumbnail && p.type === 'video'
+            ? `<video src="${esc(thumb)}" muted playsinline preload="metadata"></video>`
+            : `<img loading="lazy" src="${esc(thumb)}" onerror="this.style.opacity=.25">`}
+          <div class="gtm-prompt" title="${esc(prompts.title(p))}">${esc(prompts.caption(p).slice(0, 120) || '(no prompt)')}</div>
           <div class="gtm-badges">${badges}</div>`;
         card.querySelector('.gtm-tagbtn').addEventListener('click', e => { e.stopPropagation(); openPop(p, e.currentTarget); });
         card.addEventListener('click', e => {
           if (e.target.classList.contains('gtm-tagbtn')) return;
           if (selectMode) { selected.has(p.id) ? selected.delete(p.id) : selected.add(p.id); render(); }
-          else window.open(`${ORIGIN}/imagine/saved/${p.id}`, '_blank');
+          else window.open(media.postUrl(p), '_blank');
         });
         elGrid.appendChild(card);
       }
@@ -2285,11 +2856,11 @@
     // ─── Init ───────────────────────────────────────────────────────────────────
     async function init() {
       buildUI();
-      try { const posts = await readAllPosts(); allPosts = Array.isArray(posts) ? posts : []; }
-      catch (e) { console.error('[Tag Manager] index read failed:', e); allPosts = []; }
+      // The image index is read when the panel opens (see togglePanel), so a large
+      // library doesn't slow down every page load.
       try { await refreshFolders(); }
       catch (e) { console.error('[Tag Manager] folder list failed:', e); }
-      console.log(`[Tag Manager] ${allPosts.length} indexed images, ${folders.length} tags.`);
+      console.log(`[Tag Manager] ${folders.length} tags.`);
     }
 
     // Gate to /imagine pages (original @match was grok.com/imagine*). Build once
@@ -2315,9 +2886,10 @@
     const CHUNK_PAUSE_MS = settingsGet('dlChunkPauseSec') * 1000;  // ms to wait between chunks
     const API_DELAY_MS   = settingsGet('apiDelayMs');        // ms between API pages
     const DL_DELAY_MS    = settingsGet('dlDelayMs');         // ms between individual file downloads
-    const ENDPOINT        = 'https://grok.com/rest/media/post/list';
-    const FOLDER_ENDPOINT = 'https://grok.com/rest/media/folder/list';
     const STORAGE_KEY    = 'grokdl_downloaded_ids'; // persisted download history
+    // True only after a full, unfiltered favorites run finished. Until then a page
+    // of already-downloaded items does NOT mean everything older was downloaded.
+    const COMPLETE_KEY   = 'grokdl_history_complete';
     // ─────────────────────────────────────────────────────────────────────────
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -2378,61 +2950,26 @@
 
     function clearHistory() {
       GM_setValue(STORAGE_KEY, '[]');
+      GM_setValue(COMPLETE_KEY, false);
     }
 
-    // ── Fetch one page via GM_xmlhttpRequest ──────────────────────────────────
-    function fetchPage(cursor, folderId) {
-      return new Promise((resolve) => {
-        const body = {
-          limit:  PAGE_SIZE,
-          filter: { source: 'MEDIA_POST_SOURCE_LIKED' },
-        };
-        if (cursor) body.cursor = String(cursor);
-        if (folderId) body.filter.folderId = folderId;
-
-        GM_xmlhttpRequest({
-          method:          'POST',
-          url:             ENDPOINT,
-          headers:         { 'Content-Type': 'application/json' },
-          data:            JSON.stringify(body),
-          withCredentials: true,
-          onload: res => {
-            if (res.status !== 200) {
-              console.error('[GrokDL] API error', res.status, res.responseText.slice(0, 200));
-              resolve(null);
-              return;
-            }
-            try { resolve(JSON.parse(res.responseText)); }
-            catch (e) { console.error('[GrokDL] JSON parse error', e); resolve(null); }
-          },
-          onerror: e => { console.error('[GrokDL] request error', e); resolve(null); },
-        });
-      });
+    // ── Fetch one page of the legacy library (everything liked before the move) ──
+    async function fetchPage(cursor, folderId) {
+      const body = { limit: PAGE_SIZE, filter: { source: 'MEDIA_POST_SOURCE_LIKED' } };
+      if (cursor) body.cursor = String(cursor);
+      if (folderId) body.filter.folderId = folderId;
+      try { return await media.request('/rest/media/post/list', body); }
+      catch (e) { console.error('[GrokDL] API error', e); return null; }
     }
 
-    // ── Fetch folder list ────────────────────────────────────────────────────
-    function fetchFolders() {
-      return new Promise((resolve) => {
-        GM_xmlhttpRequest({
-          method:          'POST',
-          url:             FOLDER_ENDPOINT,
-          headers:         { 'Content-Type': 'application/json' },
-          data:            JSON.stringify({}),
-          withCredentials: true,
-          onload: res => {
-            if (res.status !== 200) { resolve([]); return; }
-            try {
-              const data = JSON.parse(res.responseText);
-              resolve(data.folders ?? []);
-            } catch (_) { resolve([]); }
-          },
-          onerror: () => resolve([]),
-        });
-      });
+    // ── Fetch tag list ───────────────────────────────────────────────────────
+    async function fetchFolders() {
+      try { return (await media.listTags()).sort((a, b) => (a.name || '').localeCompare(b.name || '')); }
+      catch (e) { console.error('[GrokDL] tag list failed', e); return []; }
     }
 
     // ── Parse one page of results ─────────────────────────────────────────────
-    function parseResponse(data, shallowOnly = false) {
+    function parseResponse(data, shallowOnly = false, members = null) {
       if (!data) return { items: [], nextCursor: null, rawCount: 0 };
 
       console.log('[GrokDL] response keys:', Object.keys(data));
@@ -2445,20 +2982,22 @@
       console.log('[GrokDL] raw:', raw.length, '| keys:', raw[0] ? Object.keys(raw[0]) : 'n/a');
 
       const items = [];
+      // Walk the whole variation tree (edits of edits included). Same-id
+      // duplicates are de-duped later by the collection bag.
+      const walk = (item, parent, seen) => {
+        if (!item || (item.id && seen.has(item.id))) return;
+        if (item.id) seen.add(item.id);
+        harvest(item, items, parent);
+        for (const key of ['childPosts', 'images', 'videos']) {
+          for (const child of item[key] ?? []) walk(child, item.prompt ? item : parent, seen);
+        }
+      };
       for (const post of raw) {
-        harvest(post, items);
+        if (members && !members.has(String(post?.id))) continue;
         // shallowOnly = true skips child posts (used for tag downloads so only
         // the directly-tagged item is downloaded, not its generated variations)
-        if (!shallowOnly) {
-          for (const child of post?.childPosts ?? post?.children ?? post?.mediaList ?? post?.media ?? []) {
-            harvest(child, items, post);
-          }
-          // Also harvest the separate images[]/videos[] arrays (same as the
-          // per-card button), in case variations live there instead. Same-id
-          // duplicates are de-duped later by the collection bag.
-          for (const child of post?.images ?? []) harvest(child, items, post);
-          for (const child of post?.videos ?? []) harvest(child, items, post);
-        }
+        if (shallowOnly) harvest(post, items);
+        else walk(post, undefined, new Set());
       }
 
       const nextCursor =
@@ -2477,13 +3016,13 @@
         item.fileUrl    || item.sourceUrl;
       if (!url) return;
 
-      const isVid = /\.(mp4|webm|mov)/i.test(url) || item.mediaType === 'video';
+      const isVid = /\.(mp4|webm|mov)/i.test(url) || /video/i.test(item.mediaType || item.type || '');
       out.push({
         id:     String(item.id ?? item.postId ?? item.mediaId ?? item.generationId ?? Math.random()),
         url,
-        prompt: clean(item.prompt ?? item.caption ?? parent?.prompt ?? 'no-prompt', 80),
-        model:  clean(item.modelName ?? item.model ?? item.modelId ?? 'grok', 20),
-        date:   fmtDate(item.createdAt ?? item.createdTime ?? item.timestamp ?? Date.now()),
+        prompt: clean(item.prompt || item.originalPrompt || item.caption || parent?.prompt || 'no-prompt', 80),
+        model:  clean(item.modelName || item.model || item.modelId || 'grok', 20),
+        date:   fmtDate(item.createTime ?? item.createdAt ?? item.createdTime ?? item.timestamp ?? Date.now()),
         ext:    isVid ? 'mp4' : (url.match(/\.(png|webp|jpeg|jpg)/i)?.[1]?.toLowerCase() ?? 'jpg'),
       });
     }
@@ -2495,12 +3034,74 @@
     // because the API sometimes returns incomplete pages inconsistently.
     // Stop-button checks below use the module-level dlAbort flag (declared with
     // the downloader UI state) so the collection phase is cancellable too.
+    //
+    // Two sources are merged: the current library (assets/collections — all
+    // recent likes, and every tag's real membership) and the legacy post list.
+    // collectFailed is set when either couldn't be read to the end.
+    let collectFailed = false;
     async function collectAll(onStatus, history, maxPages, folderId, shallowOnly = false) {
-      const MAX_PASSES   = folderId ? 3 : 1;  // retry passes for tags only
-      const PAGE_RETRIES = 3;                  // retries per empty page before giving up
-      const RETRY_DELAY  = 1500;              // ms before retrying an empty page
-
+      collectFailed = false;
       const bag = new Map(); // accumulates across all passes
+
+      if (!folderId) {
+        // Recent likes are the newest items, so they use up the page limit first.
+        const used = await collectCurrent(onStatus, bag, history, maxPages, () =>
+          media.likedIds(n => onStatus(`Listing recent likes… (${n} found)`)));
+        if (maxPages) {
+          maxPages -= used;
+          if (maxPages <= 0) return [...bag.values()];
+        }
+        await collectLegacy(onStatus, bag, history, maxPages, null, shallowOnly, null);
+      } else {
+        // The collection says what is in the tag today. The legacy list only
+        // contributes variations and saves per-item lookups, so posts that have
+        // since been removed from the tag are ignored.
+        let ids;
+        try { ids = await media.tagIds(folderId, n => onStatus(`Listing tag… (${n} found)`)); }
+        catch (e) {
+          collectFailed = true;
+          toast('Couldn’t read this tag: ' + e.message, 'error', 6000);
+          return [];
+        }
+        await collectLegacy(onStatus, bag, null, 0, folderId, shallowOnly, new Set(ids));
+        collectFailed = false;   // anything the legacy API missed is looked up next
+        await collectCurrent(onStatus, bag, history, 0, async () => ids);
+      }
+      return [...bag.values()];
+    }
+
+    // Adds current-library items to the bag; returns how many pages' worth it used.
+    async function collectCurrent(onStatus, bag, history, maxPages, listIds) {
+      try {
+        let ids = await listIds();
+        if (maxPages) ids = ids.slice(0, maxPages * PAGE_SIZE);
+        const used = Math.ceil(ids.length / PAGE_SIZE);
+        const need = ids.filter(id => !bag.has(id));
+        // Already downloaded: no lookup needed, but keep an entry so the
+        // "skipped" count is right (callers filter by history before using it).
+        const todo = history ? need.filter(id => !history.has(id)) : need;
+        if (history) for (const id of need) if (history.has(id)) bag.set(id, { id, ext: '', known: true });
+        for (let i = 0; i < todo.length; i += 50) {
+          if (dlAbort) break;
+          onStatus(`Reading details… ${i}/${todo.length} (${bag.size} items found so far)`);
+          const out = [];
+          for (const rec of await media.fetchRecords(todo.slice(i, i + 50))) harvest(rec, out);
+          for (const item of out) bag.set(item.id, item);
+        }
+        return used;
+      } catch (e) {
+        collectFailed = true;
+        console.error('[GrokDL] current library failed', e);
+        toast('Couldn’t read your recent items: ' + e.message, 'error', 6000);
+        return 0;
+      }
+    }
+
+    // members: when set, only posts whose id is in it are collected.
+    async function collectLegacy(onStatus, bag, history, maxPages, folderId, shallowOnly, members) {
+      const MAX_PASSES   = folderId ? 3 : 1;  // retry passes for tags only
+      const PAGE_RETRIES = folderId ? 1 : 3;   // tags may simply not exist in the legacy API
+      const RETRY_DELAY  = 1500;              // ms before retrying an empty page
 
       for (let pass = 1; pass <= MAX_PASSES; pass++) {
         if (dlAbort) break;
@@ -2523,15 +3124,16 @@
           for (let attempt = 1; attempt <= PAGE_RETRIES; attempt++) {
             data = await fetchPage(cursor, folderId);
             if (!data) {
-              if (page === 1 && attempt === PAGE_RETRIES) {
-                onStatus('❌ API request failed. Are you logged in? Check console.');
-                return [...bag.values()];
+              if (attempt === PAGE_RETRIES) {
+                collectFailed = true;
+                if (!folderId) onStatus('❌ API request failed. Are you logged in? Check console.');
+                return;
               }
               onStatus(`Page ${page} failed (attempt ${attempt}/${PAGE_RETRIES}), retrying…`);
               await sleep(RETRY_DELAY);
               continue;
             }
-            const { items } = parseResponse(data, shallowOnly);
+            const { items } = parseResponse(data, shallowOnly, members);
             if (items.length === 0 && attempt < PAGE_RETRIES) {
               onStatus(`Page ${page} returned 0 items (attempt ${attempt}/${PAGE_RETRIES}), retrying…`);
               await sleep(RETRY_DELAY);
@@ -2543,7 +3145,7 @@
 
           if (!data) break;
 
-          const { items, nextCursor, rawCount } = parseResponse(data, shallowOnly);
+          const { items, nextCursor } = parseResponse(data, shallowOnly, members);
 
           let added = 0;
           for (const item of items) {
@@ -2555,7 +3157,8 @@
 
           // Early-stop optimisation: API returns newest-first, so if every item on
           // this page is already in history, everything on later pages will be too.
-          if (history && items.length > 0) {
+          // Only valid once a full run has completed (see COMPLETE_KEY).
+          if (history && items.length > 0 && GM_getValue(COMPLETE_KEY, false) === true) {
             const allKnown = items.every(i => history.has(String(i.id)));
             if (allKnown) {
               onStatus(`Page ${page}: all items already downloaded — stopping early.`);
@@ -2584,16 +3187,18 @@
           onStatus(`Pass ${pass}: no new items found — results stable at ${bag.size} items.`);
           break;
         }
+        if (folderId && bag.size === 0) break;   // nothing in the legacy API for this tag
       }
-
-      return [...bag.values()];
     }
 
     // ── Download in chunks, skipping already-downloaded IDs ──────────────────
     // Set true by the Stop button; both download loops check it at safe points.
     let dlAbort = false;
+    let dlFailures = 0;   // files that failed in the current/last run
 
     async function downloadNew(newItems, history, onStatus, tagName = '', label = '') {
+      dlFailures = 0;
+      const failedIds = new Set();
 
       if (!newItems.length) {
         onStatus('No items to download.');
@@ -2620,7 +3225,14 @@
           GM_download({
             url:     item.url,
             name,
-            onerror: e => console.warn('[GrokDL] download failed:', item.url, e),
+            // A failed file must not stay in the history, or it would be skipped forever.
+            onerror: e => {
+              console.warn('[GrokDL] download failed:', item.url, e);
+              dlFailures++;
+              failedIds.add(item.id);
+              GM_setValue(COMPLETE_KEY, false);
+              if (history.delete(String(item.id))) saveHistory(history);
+            },
           });
           justDownloaded.push(item.id);
           done++;
@@ -2629,7 +3241,7 @@
             onStatus(`Chunk ${chunkNum}/${chunks} — ${done}/${total} files queued…`);
             // Save progress to history incrementally so if browser crashes
             // we don't re-download what already went through
-            markDownloaded(history, justDownloaded.splice(0));
+            markDownloaded(history, justDownloaded.splice(0).filter(id => !failedIds.has(id)));
           }
 
           await sleep(DL_DELAY_MS);
@@ -2646,7 +3258,8 @@
       }
 
       // Final save of any remaining IDs
-      if (justDownloaded.length) markDownloaded(history, justDownloaded);
+      if (justDownloaded.length) markDownloaded(history, justDownloaded.filter(id => !failedIds.has(id)));
+      if (dlFailures) toast(`${dlFailures} file(s) failed so far — run the download again to retry them.`, 'error', 6000);
 
       if (dlAbort) onStatus(`■ Stopped — ${done} file(s) queued before stopping.`);
       return done;
@@ -2739,6 +3352,7 @@
     // Bundle items into one or more .zip files (batched to bound memory).
     // Mirrors downloadNew's history bookkeeping so re-runs skip what's saved.
     async function downloadZip(items, history, onStatus, tagName = '', zipLabel = '') {
+      dlFailures = 0;
       if (!items.length) { onStatus('No items to download.'); return 0; }
 
       const batchSize = settingsGet('zipBatchSize');
@@ -2761,7 +3375,7 @@
           fileIndex++;
           onStatus(`ZIP ${b + 1}/${batches}: fetching ${done + failed + 1}/${total}…` + (failed ? ` (${failed} failed)` : ''));
           const bytes = await fetchBytes(item.url);
-          if (!bytes) { failed++; continue; }
+          if (!bytes) { failed++; dlFailures++; continue; }
           // buildFilename returns "grok-favorites/<name>.<ext>" — used as the
           // path inside the zip, so it extracts into a tidy folder.
           files.push({ name: buildFilename(item, tagName, fileIndex, total, labelName), data: bytes });
@@ -3104,6 +3718,7 @@
             if (action === 'ids_only' || action === 'ids_quick') {
               const newIds = allItems.filter(i => !history.has(i.id)).map(i => i.id);
               markDownloaded(history, newIds);
+              GM_setValue(COMPLETE_KEY, !maxPages && !dlAbort && !collectFailed);
               const scopeLabel = action === 'ids_quick' ? ` (scanned newest ~${allItems.length} items across ${effectiveMaxPages} page(s))` : '';
               setStatus(`✅ Saved ${newIds.length} new ID(s) to history${scopeLabel}.
 Total tracked: ${history.size}.
@@ -3132,8 +3747,16 @@ No files were downloaded.`);
 
               const skipped = allItems.length - itemsToDownload.length;
               const newCount = itemsToDownload.length;
+              // Would finishing this run leave nothing undownloaded?
+              const fullScope = !maxPages && mediaFilter === 'all' && !collectFailed && !dlAbort;
 
-              if (newCount === 0) {
+              if (dlAbort) {
+                setStatus('■ Stopped before downloading anything.');
+                btn.textContent = '⬇ Download Favorites'; setColor('#2563eb');
+              } else if (newCount === 0 && collectFailed) {
+                throw new Error('Couldn’t read your whole library, so nothing was downloaded. Please try again.');
+              } else if (newCount === 0) {
+                if (fullScope) GM_setValue(COMPLETE_KEY, true);
                 setStatus(`✅ Nothing new! All ${allItems.length} favorites already downloaded.
 Generate new images, save them, then click again.`);
                 btn.textContent = '✅ Already up to date';
@@ -3146,9 +3769,11 @@ Generate new images, save them, then click again.`);
                 } else {
                   favName = favName.trim() || 'Favorites';
                   setStatus(`${newCount} to download${skipped > 0 ? `, skipping ${skipped} already downloaded` : ''}…`);
+                  GM_setValue(COMPLETE_KEY, false);   // stays false if this run is interrupted
                   const n = zipMode
                     ? await downloadZip(itemsToDownload, history, setStatus, '', favName)
                     : await downloadNew(itemsToDownload, history, setStatus, '', favName);
+                  if (fullScope && !dlAbort && !dlFailures && n === newCount) GM_setValue(COMPLETE_KEY, true);
                   if (dlAbort) {
                     setStatus(`■ Stopped — ${n} file(s) saved before stopping.`);
                     btn.textContent = '⬇ Download Favorites'; setColor('#2563eb');
@@ -3379,12 +4004,19 @@ Generate new images, save them, then click again.`);
             const skipped = allItems.length - itemsToDownload.length;
             const mediaLabel = tagMediaFilter === 'images' ? ' (images only)' : tagMediaFilter === 'videos' ? ' (videos only)' : '';
 
-            if (itemsToDownload.length === 0) {
+            if (dlAbort) {
+              setStatus('■ Stopped before downloading anything.');
+              folderBtn.textContent = '🏷 Download by Tag';
+              folderBtn.style.background = '#7c3aed';
+            } else if (itemsToDownload.length === 0 && collectFailed) {
+              throw new Error(`Couldn’t read "${folderName}". Please try again.`);
+            } else if (itemsToDownload.length === 0) {
               setStatus(`✅ Nothing new in "${folderName}"${mediaLabel}! ${skipped > 0 ? `All ${skipped} items already downloaded.` : 'Tag appears empty.'}`);
               folderBtn.textContent = '✅ Already up to date';
               folderBtn.style.background = '#16a34a';
             } else {
               setStatus(`${itemsToDownload.length} to download from "${folderName}"${mediaLabel}${skipped > 0 ? `, skipping ${skipped} already downloaded` : ''}…`);
+              GM_setValue(COMPLETE_KEY, false);   // history now has gaps relative to the full library
               const tagArg = includeTagInName ? folderName : '';
               const n = zipMode
                 ? await downloadZip(itemsToDownload, history, setStatus, tagArg, folderName)
@@ -3480,20 +4112,13 @@ Generate new images, save them, then click again.`);
         const toDownload = [];
 
         // ── Strategy 1: try the API (works for favorited/saved posts) ──────────
-        const data = await new Promise((resolve) => {
-          GM_xmlhttpRequest({
-            method:          'POST',
-            url:             'https://grok.com/rest/media/post/get',
-            headers:         { 'Content-Type': 'application/json' },
-            data:            JSON.stringify({ id: postId }),
-            withCredentials: true,
-            onload: res => {
-              try { resolve(JSON.parse(res.responseText)); }
-              catch (_) { resolve(null); }
-            },
-            onerror: () => resolve(null),
-          });
-        });
+        const data = await media.request('/rest/media/post/get', { id: postId }).catch(() => null);
+        if (data?.post && !data.post.prompt || !data?.post?.mediaUrl) {
+          // Newer creations: the old endpoint has no prompt (or no post at all).
+          const [rec] = await media.fetchRecords([postId]).catch(() => []);
+          if (rec && data?.post?.mediaUrl) data.post.prompt = rec.prompt;
+          else if (rec) toDownload.push({ url: rec.mediaUrl, id: rec.id, prompt: rec.prompt, model: 'grok', isVid: rec.type === 'video', src: 'asset' });
+        }
 
         const post = data?.post ?? data;
         if (post?.id && !data?.code) {
@@ -3518,7 +4143,7 @@ Generate new images, save them, then click again.`);
         // ── Strategy 2: extract base64 blobs directly from the card DOM ────────
         // Used for imagine page images that aren't yet saved/favorited
         if (!toDownload.length) {
-          const card = btnEl.closest('[class*="masonry-card"]') ?? btnEl.parentElement;
+          const card = btnEl.closest('[role="listitem"], [class*="masonry-card"]') ?? btnEl.parentElement;
           if (card) {
             const imgs = [...card.querySelectorAll('img')];
             let idx = 0;
@@ -3552,7 +4177,7 @@ Generate new images, save them, then click again.`);
               const url = v.src || v.currentSrc;
               if (url && !url.startsWith('data:')) toDownload.push({ url, id: postId + '_v' + idx, prompt: '', model: 'grok', src: 'dom' });
             }
-            if (idx > 0) {
+            if (idx > 0 && !toDownload.length) {
               // Already downloaded via blob above
               btnEl.textContent = `✅${idx > 1 ? ' ' + idx : ''}`;
               setTimeout(() => { btnEl.textContent = '⬇'; btnEl.disabled = false; }, 3000);
@@ -3567,8 +4192,8 @@ Generate new images, save them, then click again.`);
           const unique = toDownload.filter(i => { if (!i.url || seen.has(i.url)) return false; seen.add(i.url); return true; });
           console.log('[GrokDL] card downloading', unique.length, 'file(s) via', unique[0]?.src, 'for', postId);
           for (const item of unique) {
-            const isVid = /\.(mp4|webm|mov)/i.test(item.url);
-            const ext   = isVid ? 'mp4' : (item.url.match(/\.(png|webp|jpeg|jpg)/i)?.[1]?.toLowerCase() ?? 'jpg');
+            const isVid = item.isVid || /\.(mp4|webm|mov)/i.test(item.url);
+            const ext  = isVid ? 'mp4' : (item.url.match(/\.(png|webp|jpeg|jpg)/i)?.[1]?.toLowerCase() ?? 'jpg');
             const prompt = clean(item.prompt, 60);
             const model  = clean(item.model, 20);
             const name   = `grok-favorites/${String(item.id).slice(0,8)}_${model}_${prompt}.${ext}`;
@@ -3591,11 +4216,15 @@ Generate new images, save them, then click again.`);
       }
     }
 
+    const linkPostId = card =>
+      card.querySelector('a[href*="/imagine/post/"]')?.getAttribute('href').match(/\/imagine\/post\/([0-9a-f-]{36})/i)?.[1] || null;
+
     function injectCardButton(card) {
       if (card.querySelector('.grokdl-card-btn')) return; // already injected
 
-      // Try React fiber first (works when img src is a base64 blob with no URL to parse)
-      let postId = getPostIdFromFiber(card);
+      // Current layout: the card's own link names the post. Older layout: React
+      // fiber (works when img src is a base64 blob with no URL to parse).
+      let postId = linkPostId(card) || getPostIdFromFiber(card);
 
       // Fallback: parse from img/video src URL
       if (!postId) {
@@ -3628,7 +4257,7 @@ Generate new images, save them, then click again.`);
       btn.addEventListener('click', (e) => {
         e.stopPropagation(); // don't open the image viewer
         e.preventDefault();
-        downloadCard(postId, btn);
+        downloadCard(linkPostId(card) || postId, btn);   // re-read: virtual lists can reuse a card
       });
 
       card.appendChild(btn);
@@ -3636,6 +4265,9 @@ Generate new images, save them, then click again.`);
 
     function injectAllCardButtons() {
       document.querySelectorAll('.group\\/media-post-masonry-card').forEach(injectCardButton);
+      document.querySelectorAll('[role="listitem"]').forEach(card => {
+        if (linkPostId(card)) injectCardButton(card);
+      });
     }
 
     // Watch for new cards being added to the DOM (virtual scroll).
@@ -3649,6 +4281,7 @@ Generate new images, save them, then click again.`);
     }
     const cardObserver = new MutationObserver(scheduleCardInject);
     cardObserver.observe(document.body, { childList: true, subtree: true });
+    scheduleCardInject();   // cards already on screen when the script starts
 
     // ── Boot ──────────────────────────────────────────────────────────────────
     if (document.body) buildUI();
@@ -3714,17 +4347,43 @@ Generate new images, save them, then click again.`);
     // Locate Grok's "Type to imagine" box. Try the most specific selectors first,
     // then fall back to any contenteditable / textarea on the page.
     function findPromptBox() {
-      return document.querySelector('textarea[placeholder*="imagine" i]')
+      // Grok's box is now a TipTap/ProseMirror rich-text editor.
+      return [...document.querySelectorAll('.ProseMirror[contenteditable="true"]')].find(el => el.offsetParent !== null || el.getClientRects().length)
+          || document.querySelector('textarea[placeholder*="imagine" i]')
           || document.querySelector('input[placeholder*="imagine" i]')
           || document.querySelector('textarea[placeholder*="Type to" i]')
           || document.querySelector('[contenteditable="true"]')
-          || document.querySelector('textarea');
+          || document.querySelector('textarea:not(#grokpr-input)');
+    }
+
+    // Read one line per paragraph (textContent would glue paragraphs together).
+    function readBox(el) {
+      if (!el.isContentEditable) return el.value || '';
+      const blocks = [...el.children];
+      return blocks.length ? blocks.map(b => b.innerText.replace(/\n$/, '')).join('\n') : el.innerText;
     }
 
     function getCurrentPrompt() {
       const el = findPromptBox();
-      if (!el) return '';
-      return (el.isContentEditable ? el.textContent : el.value || '').trim();
+      return el ? readBox(el).trim() : '';
+    }
+
+    // Replace a rich-text editor's content. Editing its DOM directly gets reverted
+    // by the editor, so select everything and send a paste, which it handles itself.
+    function setRichText(el, text) {
+      el.focus();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      setTimeout(() => {   // let the editor notice the new selection first
+        const data = new DataTransfer();
+        data.setData('text/plain', text);
+        const ev = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+        el.dispatchEvent(ev);
+        if (!ev.defaultPrevented) document.execCommand('insertText', false, text);
+      }, 50);
     }
 
     // Write into Grok's box in a way React notices (native setter + input event).
@@ -3734,13 +4393,11 @@ Generate new images, save them, then click again.`);
       if (!el) { alert("Couldn't find Grok's prompt box on this page."); return; }
       let finalText = text;
       if (appendMode) {
-        const cur = (el.isContentEditable ? el.textContent : el.value || '').replace(/\s+$/, '');
+        const cur = readBox(el).trim();
         if (cur) finalText = cur + ', ' + text;
       }
       if (el.isContentEditable) {
-        el.focus();
-        el.textContent = finalText;
-        el.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        setRichText(el, finalText);
       } else {
         const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value') && Object.getOwnPropertyDescriptor(proto, 'value').set;
@@ -4251,31 +4908,9 @@ Generate new images, save them, then click again.`);
     let built = false, overlay = null;
 
     // ── Data sources (all read-only) ─────────────────────────────────────────
-    function loadIndexPosts() {
-      return new Promise(resolve => {
-        let req;
-        try { req = indexedDB.open('GrokSearchIndex'); } catch (_) { resolve(null); return; }
-        req.onerror = () => resolve(null);
-        req.onsuccess = e => {
-          const db = e.target.result;
-          if (!db.objectStoreNames.contains('posts')) { resolve([]); return; }
-          try {
-            const store = db.transaction('posts', 'readonly').objectStore('posts');
-            store.getAll().onsuccess = ev => resolve(ev.target.result || []);
-          } catch (_) { resolve(null); }
-        };
-      });
-    }
+    const loadIndexPosts = backupReadIndex;
     async function loadTagCount() {
-      try {
-        const res = await fetch('https://grok.com/rest/media/folder/list', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin',
-        });
-        if (!res.ok) return null;
-        const j = await res.json();
-        const arr = j.folders || j.folderList || j.list || [];
-        return Array.isArray(arr) ? arr.length : null;
-      } catch (_) { return null; }
+      try { return (await media.listTags()).length; } catch (_) { return null; }
     }
     function jsonCount(key) { try { const a = JSON.parse(GM_getValue(key, '[]')); return Array.isArray(a) ? a.length : 0; } catch (_) { return 0; } }
     function promptStats() {

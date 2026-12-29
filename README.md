@@ -41,6 +41,7 @@ Beyond the four core tools, 2.0 adds prompt **templates with variables**, **cust
 - **First-time full index** of your entire saved library, with a live status readout in the bar.
 - **Incremental updates** — later visits only fetch images newer than what's already stored, stopping as soon as they hit a known one.
 - **Multi-term search** — every term must match the prompt.
+- **Finds edits and videos too** — a result also matches on the prompts of the images it was made from, so searching `nurse` includes a nurse image you later edited with `change the background` or turned into a video. The Tags panel search and auto-tag rules work the same way.
 - **Newest / oldest sort** toggle.
 - **Date filter** — From/To date pickers that narrow results by creation date; works with a keyword search or on its own.
 - **🔀 Shuffle** — randomize the current results for inspiration or reviewing a large collection.
@@ -201,7 +202,9 @@ The script is one outer wrapper containing four self-contained modules, each kee
 - **`#grok-toolkit-dock`** — a fixed bottom-right column that the Tag Manager, Downloader, and Saved Prompts buttons are placed into, so they stack neatly instead of overlapping each other or Grok's UI.
 - **A single-page-app path watcher** — Grok changes the URL without reloading, so the toolkit watches for navigation and shows/hides the right tools per page (the search bar only on Saved, the Tag Manager and Saved Prompts only on Imagine pages, and the whole dock hidden on the single-image `/imagine/post/...` view so it doesn't cover Grok's own controls).
 
-The **Favorites Search** module owns the `GrokSearchIndex` IndexedDB store; the **Tag Manager** reads from it. The **Downloader** keeps its own download history in script storage (`grokdl_downloaded_ids`), and **Saved Prompts** stores its library in `grok_saved_prompts`. The modules don't otherwise share state, and each uses its own ID/CSS prefix (`grok-*`, `gtm-*`, `grokdl-*`, `grokpr-*`) to avoid collisions.
+All modules talk to Grok through one shared API layer. Since Grok's backend change in late August 2026, recent likes and tags live in *collections* and *assets*, while older likes are still served by the previous post list; the toolkit reads both and merges them.
+
+The **Favorites Search** module builds the `GrokSearchIndex` IndexedDB store; the **Tag Manager** reads from it and adds tagged items that were never liked. The **Downloader** keeps its own download history in script storage (`grokdl_downloaded_ids`), and **Saved Prompts** stores its library in `grok_saved_prompts`. The modules don't otherwise share state, and each uses its own ID/CSS prefix (`grok-*`, `gtm-*`, `grokdl-*`, `grokpr-*`) to avoid collisions.
 
 ---
 

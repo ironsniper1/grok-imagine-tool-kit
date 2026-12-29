@@ -5,6 +5,64 @@ All notable changes to **Grok Imagine Toolkit** are documented here.
 This project adheres loosely to [Semantic Versioning](https://semver.org/) and the
 [Keep a Changelog](https://keepachangelog.com/) format. Newest releases first.
 
+## [2.4.0] — 2026-12-29
+
+### Added
+- **Search, the Tags panel, and auto-tag now find edits and videos by the image they were made from.** If you made a nurse image, then edited it with "change the background" or turned it into a video, searching "nurse" finds all of them. Unrelated prompts in the same chat don't count.
+- Hovering over a result shows the prompts it was made from.
+
+### Changed
+- After updating, the toolkit reads your conversations once more to record these links. It runs in the background on the Saved page, can take 10-20 minutes for a large library, and resumes if interrupted. Existing search results keep working meanwhile.
+- Auto-tag rules match more items than before, so preview them before applying.
+- Videos made without a prompt show the prompt of their source image.
+- Importing a backup from an older version keeps the edit links already in the index.
+
+## [2.3.0] — 2026-12-29
+
+### Fixed
+- **Search and the Tags panel now cover everything you've created, not just what you've liked.** Grok's Saved page shows all creations, but the index only held liked ones, so searches could miss a large share of matching images. The first sync runs in the background on the Saved page and can take 10–20 minutes for a large library. It resumes if interrupted, and later visits only check for changes.
+
+### Changed
+- "All images" and auto-tag rules in the Tags panel include creations you haven't liked. Download Favorites still downloads liked items only.
+- The Tags panel lists newest images first.
+- Rate limits from Grok are waited out for longer before giving up.
+
+## [2.2.2] — 2026-12-29
+
+### Fixed
+- **Images in the Tags panel and search results show at full size** instead of being squashed into thin strips that looked blank, with prompts and tag labels cut off.
+- Videos without a thumbnail show their first frame in the Tags panel instead of a blank card.
+
+## [2.2.1] — 2026-12-29
+
+### Fixed
+- **The toolkit button no longer covers Grok's Submit button.** In narrower windows the dock now sits above the prompt box, and follows it as it grows.
+- Notifications no longer block clicks on the prompt box.
+- Less work on page load for large libraries: the Tags panel reads the image index when you open it.
+
+## [2.2.0] — 2026-12-29
+
+Compatibility release for Grok's new Imagine backend. In late August 2026 Grok moved new creations, likes, and tags to a new system, so the toolkit had stopped seeing anything newer.
+
+### Fixed
+- **Search, Tag Manager, and Downloader see recent likes again.** The toolkit now reads Grok's new library as well as the old one and merges them. Recent likes are added to the search index automatically on your next visit to the Saved page; no rebuild is needed.
+- **Tags use Grok's new collections**, so tags created since the change show up, and creating, renaming, deleting, merging, and tagging go to the current system.
+- **Per-card ⬇ buttons are back** on Grok's redesigned grid.
+- **Saved Prompts inserts correctly** into Grok's new rich-text prompt box, including multi-line prompts.
+- **Search results hide Grok's redesigned grid** properly while they're shown.
+- **Stopped downloads now resume.** Re-running after Stop could report "Nothing new!" when the newest page was already downloaded, leaving older files behind.
+- **Failed downloads are retried next time** instead of being recorded as downloaded.
+- **The `{date}` filename token uses the creation date** instead of today's date.
+- **Download Favorites includes edits of edits**, matching what search indexes.
+- **Opening the Dashboard or a backup before ever visiting Saved no longer breaks search.** Affected databases are repaired automatically.
+- **Auto-tag checks a tag's real contents first**, so already-tagged images are skipped even if you haven't opened that tag.
+- The Tags panel picks up newly indexed images without a page reload.
+- `Ctrl+F` and the arrow keys are no longer captured away from the Saved page or while you type in another box.
+
+### Changed
+- Temporary Grok errors and rate limits are retried automatically.
+- Merging stops short of deleting a tag if its contents can't be read in full.
+
 ## [2.1.0] — 2026-07-29
 
 Tag management, full backup/restore, an actionable dashboard, and a major search-indexing fix that finally captures every variation and video.
